@@ -1,0 +1,5 @@
+# Agent instructions
+
+Read SPECIFICATION.md and ROADMAP.md before work. Implement only the explicitly authorized phase. Preserve approved architecture; raise ambiguities and deviations before implementing them. Keep code simple, modular, testable and generic. Python orchestrates; rclone transfers/encrypts. No shell=True, implicit sudo, custom crypto, daemon or resume. Never run destructive operations against real data, real cloud destinations or production crontab during development. Use isolated fixtures and mocks; distinguish mocked tests from real integration evidence. Never expose or commit credentials. Keep operational config secret-free. Do not modify workstation_setup until separately authorized. Do not commit or push without user approval. Use git --no-pager diff for reviews.
+
+After each phase write report.md at repository root (excluded from Git), including scope, implementation, decisions, changed files, exact tests/commands and results, gate evidence, known limitations, deviations, blockers and open questions. Report failures honestly; do not claim unexecuted tests passed. Stop after the authorized phase for review.
