@@ -135,9 +135,9 @@ jobs:
             ("backup", "validate --config missing.yaml", 2),
             ("backup", f"install --config {self.root}/absent.yaml", 2), ("backup", "status", 0), ("backup", "history", 0),
             ("backup", "run --config missing.yaml", 2), ("backup", "run docs --dry-run --config missing.yaml", 2),
-            ("restore", "list docs", 3),
-            ("restore", "run docs --date 2025-01-01 --from a --target b --dry-run", 3),
-            ("restore", "run docs --latest", 3),
+            ("restore", "list docs --config config.example.yaml", 2),
+            ("restore", "run docs --date 2025-01-01 --from a --target b --dry-run --config config.example.yaml", 2),
+            ("restore", "run docs --latest --config config.example.yaml", 2),
             ("restore", "run docs --latest --date today", 2),
             ("restore", "run docs --force", 2),
         ]
@@ -146,8 +146,6 @@ jobs:
                 result = subprocess.run([sys.executable, script + ".py", *args.split()],
                                         cwd=ROOT, capture_output=True, text=True)
                 self.assertEqual(result.returncode, expected, result.stderr)
-                if expected == 3:
-                    self.assertIn("not implemented", result.stderr)
                 if expected == 0 and args.startswith("validate"):
                     self.assertIn("WARNING", result.stderr)
 

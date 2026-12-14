@@ -18,3 +18,7 @@ Each phase requires review of report.md and explicit approval before advancing. 
 - Phase 6 activates cron and validates real schedules, preservation and idempotence under OQ-P3-04.
 - Phase 7 workstation_setup owns OQ-P3-01 idempotent fstab provisioning with backup, conflict rejection, preservation and validation, OQ-P3-06 official rclone and all system and shared Python dependencies, and OQ-P3-07 1Password recovery of missing rclone.conf with owner-only access and controlled refresh. Never overwrite an existing configuration.
 - Phase 8 proves OQ-P3-07 recovery independent of LNX and backup destinations, then validates disaster recovery.
+
+## Phase 4 completion decisions
+
+QG5 covers OQ-P4-01 exact snapshot IDs, OQ-P4-02 visible latest-only fallback, OQ-P4-03 numeric ownership and safe mode recovery, OQ-P4-04 internal link chains and dangling links with perimeter validation, and OQ-P4-05 bounded descriptors under a reduced limit. OQ-P4-06 adds the required backup-side invalidation, verified publication and restore-side validation of an encrypted-as-configured sibling tree marker. Exercise missing and inconsistent markers, valid empty trees, copy extras, failure isolation and interrupted updates under QG2 through QG5. Keep mandatory native tree verification. Subsequent infrastructure testing must check sibling permissions, provider consistency and mounted recovery before production use.

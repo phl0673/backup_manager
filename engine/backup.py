@@ -10,7 +10,7 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import dependencies, snapshot
+from . import dependencies, snapshot, tree
 from .commands import Rclone, filters, hooks
 from .credentials import private
 from .paths import overlaps
@@ -52,6 +52,13 @@ def transfer(job, dest, guard, source, pair, dry, result):
         action = "sync" if mirror else "copy"
         result.plan = action
         options = ["--links", *filters(job)]
+        if not dry:
+            result.error = "Tree marker invalidation failed"
+            meta = guard.enter_context(tree.sidecar(remote, write=True))
+            tree.invalidate(meta)
+            remote.run("mkdir", remote.root)
+            if dest.dest == "local" and dest.path not in guard.pins:
+                guard.pin(dest.path)
         result.error = "Tree transfer failed"
         remote.run(action, source, remote.root, *options,
                    *(["--delete-after"] if mirror else []),
@@ -62,6 +69,10 @@ def transfer(job, dest, guard, source, pair, dry, result):
             remote.run("check", source, remote.root, "--download", *options,
                        *([] if mirror else ["--one-way"]))
             result.verification = "SUCCESS"
+        if not dry:
+            result.error = "Tree manifest publication failed"
+            with staging() as stage:
+                tree.publish(remote, meta, job, stage)
     result.status = "SUCCESS"
     result.error = None
 
@@ -217,6 +228,10 @@ def run(config, selected, dry):
         print(str(exc))
         return Exit.FAILED
     report = Report("dry-run" if dry else "backup", rclone_version=version)
+    return recorded(config, report, dry, lambda: jobs(config, selected, dry, report))
+
+
+def recorded(config, report, dry, operation):
     name = f"{time.time_ns()}-{uuid.uuid4().hex}"
     logger = logging.getLogger()
     old_level = logger.level
@@ -234,14 +249,14 @@ def run(config, selected, dry):
             with exclusive_lock(LOCK):
                 if not dry:
                     cleanup()
-                status, disposition = jobs(config, selected, dry, report)
+                status, disposition = operation()
             code = Exit.OK if status == "SUCCESS" else Exit.FAILED
         except Busy:
             report.issue("Operation already running")
             status, disposition, code = "FAILED", "rejected", Exit.BUSY
         except KeyboardInterrupt:
             report.issue("Execution interrupted", error=True)
-            completed = any(d.status == "SUCCESS" for job in report.jobs for d in job.destinations)
+            completed = any(d.status in ("SUCCESS", "PARTIAL") for job in report.jobs for d in job.destinations)
             status = "PARTIAL" if completed else "FAILED"
             disposition, code = "interrupted", Exit.FAILED
         except OSError:
@@ -253,7 +268,8 @@ def run(config, selected, dry):
         os.replace(temp.name, path)
         logging.info("Finished %s", status)
         print(raw)
-        prune(config.log_retention_days)
+        if report.operation != "restore-dry-run":
+            prune(config.log_retention_days)
         return code
     except OSError:
         print("Execution records unavailable")

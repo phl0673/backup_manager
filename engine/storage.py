@@ -45,7 +45,9 @@ class Guard(ExitStack):
         fd = open_directory(path)
         self.callback(os.close, fd)
         self.fds.append(fd)
-        self.pins[path] = identity(fd)
+        current = identity(fd)
+        if self.pins.setdefault(path, current) != current:
+            raise OSError("Pinned storage changed")
         return fd
 
     def bind(self, path, mount=None, destination=False):
@@ -56,7 +58,7 @@ class Guard(ExitStack):
         base = path.parent
         while destination and not mount and not base.exists():
             base = base.parent
-        fd = self.pin(base)
+        fd = self.parent_fd = self.pin(base)
         if mount and mount_id(fd) != self.expected[0]:
             raise OSError("Nested mount boundary")
         if (mount or not destination or path.exists()) and mount_id(self.pin(path)) != mount_id(fd):

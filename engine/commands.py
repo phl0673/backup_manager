@@ -42,7 +42,7 @@ def hooks(job, stage, outcome):
         logging.info("%s %s", key, status)
         if status != "SUCCESS":
             ok = False
-            if stage == "pre_backup":
+            if stage in ("pre_backup", "pre_restore"):
                 break
     return ok
 
@@ -57,7 +57,8 @@ class RemoteError(OSError):
 
 class Rclone:
     def __init__(self, guard, destination=None, local=None):
-        self.guard = guard
+        self.guard = self.storage = guard
+        self.destination = destination
         self.env = credentials.environment()
         self.config = "/dev/null"
         if destination is None:

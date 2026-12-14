@@ -10,6 +10,8 @@ def parse_path(value, remote=False):
             or any(part in (".", "..") for part in value.split("/"))):
         raise ValueError
     path = Path(value)
+    if any(part.startswith(".backup-manager-tree-") for part in path.parts):
+        raise ValueError
     if remote:
         if value.startswith(("/", "~", "-")):
             raise ValueError

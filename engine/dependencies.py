@@ -41,6 +41,11 @@ def check(config, selected=None, dry=False, install=False):
                         raise DependencyError("backup hook executable")
         if job.format == "tree":
             commands.add("sync" if job.mode == "mirror" else "copy")
+            if not dry:
+                commands.update(("mkdir", "deletefile", "copyto"))
+                flags.add("--immutable")
+                help_flags["lsjson"] = {"--recursive"}
+                help_flags["cat"] = {"--count"}
             if job.mode == "mirror":
                 flags.add("--delete-after")
             if dry:
@@ -72,6 +77,39 @@ def check(config, selected=None, dry=False, install=False):
                     probe(*mounts.LSBLK)
     destinations = [d for j in jobs for d in j.destinations]
 
+    return capabilities(destinations, commands, flags, help_flags)
+
+
+def restore(job, destinations, *, listing=False, dry=False, tree=False, mount=None):
+    commands = {"lsjson"}
+    flags = {"--use-json-log", "--stats", "--config", "--retries", "--links"}
+    help_flags = {"cat": {"--count"}}
+    if tree or (listing and job.format == "tree"):
+        help_flags["lsjson"] = {"--recursive"}
+    if not listing and not dry:
+        for stage in ("pre_restore", "post_restore"):
+            for hook in job.hooks[stage]:
+                if not shutil.which(hook.command[0]):
+                    raise DependencyError("restore hook executable")
+        if tree:
+            commands.add("copyto")
+            flags.add("--ignore-times")
+            help_flags["check"] = {"--download", "--one-way"}
+            help_flags["cat"].add("--discard")
+        else:
+            commands.add("copyto")
+    for point in (mount, *(d.required_mount for d in destinations)):
+        if point:
+            try:
+                source, _ = mounts.declaration(point)
+            except (OSError, ValueError):
+                continue  # Live guard reports the affected storage.
+            if source.startswith("UUID="):
+                probe(*mounts.LSBLK)
+    return capabilities(destinations, commands, flags, help_flags)
+
+
+def capabilities(destinations, commands, flags, help_flags):
     def rclone(*args):
         return probe("rclone", *args, "--config", "/dev/null")
 

@@ -76,8 +76,10 @@ def checksum(remote, name):
     return value
 
 
-def listing(remote, *, missing=True):
-    items = json.loads(remote.run("lsjson", remote.root, missing=missing), object_pairs_hook=unique_object)
+def listing(remote, *, missing=True, links=False):
+    options = ["--links"] if links else []
+    raw = remote.run("lsjson", remote.root, *options, missing=missing)
+    items = json.loads(raw, object_pairs_hook=unique_object)
     if not isinstance(items, list):
         raise ValueError("Invalid listing")
     names = {}
@@ -114,7 +116,7 @@ def unique_object(fields):
     return data
 
 
-def inconsistency(job, remote, names, archive, marker, stamp):
+def manifest(job, remote, names, archive, marker, stamp, *, strict=False):
     if archive not in names:
         return "missing archive"
     if marker not in names:
@@ -124,6 +126,8 @@ def inconsistency(job, remote, names, archive, marker, stamp):
     try:
         raw = remote.run("cat", remote.file(marker), "--count", "65537")
     except RemoteError:
+        if strict:
+            raise
         return "unreadable manifest"
     try:
         data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object)
@@ -138,6 +142,7 @@ def inconsistency(job, remote, names, archive, marker, stamp):
         return "invalid manifest or ownership"
     if names[archive] != data["size"]:
         return "archive size mismatch"
+    return data
 
 
 def retain(job, remote, result, pair, before):
@@ -159,8 +164,8 @@ def retain(job, remote, result, pair, before):
     for stem, stamp, days in candidates(job, before):
         archive, marker = stem + ".tgz", stem + ".json"
         reason = ("invalid timestamp" if days is None or days < 0 else
-                  inconsistency(job, remote, names, archive, marker, stamp))
-        if reason:
+                  manifest(job, remote, names, archive, marker, stamp))
+        if isinstance(reason, str):
             result.warnings.append(f"Preserved {stem} ({reason})")
         elif days >= job.retention_days:
             expired.append((archive, marker))

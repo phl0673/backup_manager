@@ -21,11 +21,16 @@ def main(restore=False, argv=None):
     run = commands.add_parser("run")
     run.add_argument("--dry-run", action="store_true")
     if restore:
-        commands.add_parser("list").add_argument("job")
+        listing = commands.add_parser("list")
+        listing.add_argument("job")
+        for command in (listing, run):
+            command.add_argument("--config", type=Path,
+                                 default=Path(__file__).resolve().parents[1] / "config.yaml")
         run.add_argument("job")
         selection = run.add_mutually_exclusive_group()
         selection.add_argument("--latest", action="store_true")
         selection.add_argument("--date")
+        selection.add_argument("--id", dest="identifier", metavar="STEM")
         run.add_argument("--from", dest="destination", metavar="NAME")
         run.add_argument("--target", metavar="PATH")
     else:
@@ -39,9 +44,6 @@ def main(restore=False, argv=None):
         validate.add_argument("--config", type=Path,
                               default=Path(__file__).resolve().parents[1] / "config.yaml")
     args = parser.parse_args(argv)
-    if restore:
-        print(f"{args.action} is not implemented", file=sys.stderr)
-        return Exit.UNIMPLEMENTED
     if args.action in ("history", "status"):
         from .backup import show
         return show(args.action)
@@ -55,6 +57,9 @@ def main(restore=False, argv=None):
         return Exit.FAILED
     try:
         config = load(args.config)
+        if restore:
+            from .restore import dispatch
+            return dispatch(config, args)
         if args.action == "install":
             from .install import install
             from .backup import safe_paths

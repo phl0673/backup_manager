@@ -247,7 +247,9 @@ class Local(Fixture):
 class Boundaries(Fixture):
     def test_external_output_and_transfer_failure(self):
         fake = self.base / "rclone"
-        fake.write_text("#!/bin/sh\necho SENTINEL >&2\necho SENTINEL\nexit 9\n")
+        backup.tree.directory(self.dest).mkdir()
+        fake.write_text('#!/bin/sh\ncase "$1" in mkdir) exit 0;; lsjson) echo "[]"; exit 0;; esac\n'
+                        "echo SENTINEL >&2\necho SENTINEL\nexit 9\n")
         fake.chmod(0o700)
         with patch.dict(os.environ, PATH=str(self.base)):
             result = self.invoke(self.tree(), expected=1)
@@ -285,8 +287,9 @@ class Boundaries(Fixture):
         self.assertEqual(remote.run.call_count, 1)
 
     def test_post_failure_and_tree_verification(self):
+        backup.tree.directory(self.dest).mkdir()
         hooks = dict(self.job.hooks, post_backup=(self.hook("raise SystemExit(1)"), self.hook("pass")))
-        with patch("engine.commands.Rclone.run", side_effect=[b"", OSError()]):
+        with patch("engine.commands.Rclone.run", side_effect=[b"", b"[]", b"", b"", OSError()]):
             result = self.invoke(self.tree(hooks=hooks), expected=1)
         self.assertEqual(result["verification"], "FAILED")
         self.assertEqual(self.result["hooks"]["post_backup.2"], "SUCCESS")
@@ -375,13 +378,14 @@ jobs:
         self.assertRaises(ValueError, snapshot.checksum, remote, "x")
 
     def test_tree_preparation_and_cleanup_order(self):
+        backup.tree.directory(self.dest).mkdir()
         flag = self.base / "ready"
         hooks = dict(self.job.hooks,
                      pre_backup=(self.hook(f"from pathlib import Path; Path('{flag}').touch()"),),
                      post_backup=(self.hook(f"from pathlib import Path; Path('{flag}').unlink()"),))
         def check(*args, **kwargs):
             self.assertTrue(flag.exists())
-        with patch("engine.commands.Rclone.run", side_effect=check) as command:
+        with patch("engine.tree.publish"), patch("engine.tree.invalidate"), patch("engine.commands.Rclone.run", side_effect=check) as command:
             self.invoke(self.tree(hooks=hooks))
-            self.assertEqual(command.call_count, 2)
+            self.assertEqual(command.call_count, 4)
         self.assertFalse(flag.exists())
