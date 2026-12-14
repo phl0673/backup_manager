@@ -1,0 +1,29 @@
+schedule: '0 3 * * *'
+log_retention_days: 30
+defaults:
+  crypt: true
+  verify: true
+  retention_days: 30
+jobs:
+  - name: documents
+    enabled: false
+    source: ~/Documents
+    mode: snapshot
+    format: tgz
+    exclude: ['*.log']
+    destinations:
+      - name: archive
+        dest: gdrive
+        path: Backups/Documents
+  - name: photos
+    enabled: false
+    source: /mnt/photos
+    required_mount: /mnt/photos
+    mode: mirror
+    format: tree
+    destinations:
+      - name: disk
+        dest: local
+        path: /mnt/archive/photos
+        required_mount: /mnt/archive
+        crypt: false

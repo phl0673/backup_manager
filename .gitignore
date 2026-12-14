@@ -1,0 +1,16 @@
+/report.md
+.venv/
+__pycache__/
+*.py[cod]
+.coverage
+.pytest_cache/
+rclone.conf*
+.env*
+secrets/
+logs/
+reports/
+tmp/
+*.log
+*.lock
+
+.coverage.*
