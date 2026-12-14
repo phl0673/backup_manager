@@ -2,7 +2,7 @@ import argparse
 import sys
 from pathlib import Path
 
-from .config import ConfigError, load
+from .dependencies import DependencyError
 from .runtime import Exit
 
 
@@ -30,21 +30,48 @@ def main(restore=False, argv=None):
         run.add_argument("--target", metavar="PATH")
     else:
         run.add_argument("job", nargs="?")
-        for action in ("install", "status", "history"):
+        run.add_argument("--config", type=Path, default=Path(__file__).resolve().parents[1] / "config.yaml")
+        commands.add_parser("install").add_argument(
+            "--config", type=Path, default=Path(__file__).resolve().parents[1] / "config.yaml")
+        for action in ("status", "history"):
             commands.add_parser(action)
         validate = commands.add_parser("validate")
         validate.add_argument("--config", type=Path,
                               default=Path(__file__).resolve().parents[1] / "config.yaml")
     args = parser.parse_args(argv)
-    if args.action != "validate":
+    if restore:
         print(f"{args.action} is not implemented", file=sys.stderr)
         return Exit.UNIMPLEMENTED
+    if args.action in ("history", "status"):
+        from .backup import show
+        return show(args.action)
+    try:
+        import yaml
+        if getattr(yaml, "__version__", "").split(".")[0] != "6":
+            raise ImportError
+        from .config import ConfigError, load
+    except (ImportError, AttributeError):
+        print("Missing or incompatible PyYAML. Run workstation_setup.", file=sys.stderr)
+        return Exit.FAILED
     try:
         config = load(args.config)
+        if args.action == "install":
+            from .install import install
+            from .backup import safe_paths
+            if not safe_paths(config):
+                return Exit.INVALID
+            install(config, args.config)
+            return Exit.OK
+        if args.action == "run":
+            from .backup import run as execute
+            return execute(config, args.job, args.dry_run)
     except ConfigError as exc:
         for error in exc.errors:
             print(f"ERROR {error}", file=sys.stderr)
         return Exit.INVALID
+    except (DependencyError, ValueError) as exc:
+        print(str(exc), file=sys.stderr)
+        return Exit.FAILED
     for warning in config.warnings:
         print(f"WARNING {warning}", file=sys.stderr)
     print("Configuration valid")

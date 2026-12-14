@@ -36,14 +36,14 @@ jobs:
       - command: [docker, start, homeassistant]
   - name: nas
     enabled: false
-    source: /mnt/disk1
+    source: /mnt/disk1/data
     required_mount: /mnt/disk1
     mode: mirror
     format: tree
     destinations:
       - name: disk2
         dest: local
-        path: /mnt/disk2
+        path: /mnt/disk2/data
         required_mount: /mnt/disk2
         crypt: false
 ```
@@ -62,7 +62,7 @@ Process enabled jobs and destinations sequentially; failure of one does not prev
 ## Encryption and verification
 Per-destination crypt defaults true. Dynamically resolve encrypted rclone remotes from logical dest/path and shared secrets, with content, filename and directory encryption. No manual crypt remote per destination, no custom crypto. Backup and restore share resolver. Protect local credential files and temporary plaintext, redact secrets from logs, errors and command diagnostics. Rclone obfuscation is not sufficient protection. Validate actual rclone capabilities before implementation.
 
-Verify defaults true, overridable per job. TGZ always validate local archive; verify destination transfer when enabled. Each archive has an independently encrypted JSON manifest (job, timestamp, format, size, SHA-256, version), published only after successful transfer and configured verification. Missing/invalid manifest or checksum mismatch means invalid backup, report ERROR, exclude from restore, never automatically delete corrupted archives. Manifest is a candidate marker, not proof of integrity. Tree verification uses rclone check/cryptcheck or equivalent appropriate to backend and mode; copy permits extra destination files. Verification failure marks destination failed, blocks purge, preserves previous valid backups. Restore integrity verification mandatory regardless of backup verify setting. Establish how tree integrity is verified independently of original source before implementation; do not claim guarantees unsupported by backend.
+Verify defaults true, overridable per job. TGZ always validate local archive; verify destination transfer when enabled. Each archive has an independently encrypted JSON manifest (job, timestamp, format, size, SHA-256, version), published only after successful transfer and configured verification. A missing or invalid manifest or checksum mismatch invalidates a backup. Report ERROR on publication or restore, exclude from restore and never automatically delete known corrupted archives. Historical retention uses OQ-P3-08 warnings. Manifest is a candidate marker, not proof of integrity. Tree verification uses rclone check/cryptcheck or equivalent appropriate to backend and mode; copy permits extra destination files. Verification failure marks destination failed, blocks purge, preserves previous valid backups. Restore integrity verification mandatory regardless of backup verify setting. OQ-P3-03 defines the limits of independent verification.
 
 ## Retention
 TGZ only; default 30 days, job override, zero disables. Tree does not inherit retention and explicit retention on tree is an error. Purge only after new successful verified backup on that destination, keep at least one valid backup, scope to job archives, never auto-delete corrupted archives. If verification disabled, no purge without successful verification. No tiered retention.
@@ -85,3 +85,14 @@ Standalone first; later workstation_setup provisions dependencies, repo, config,
 
 ## Implementation constraints
 Raise ambiguous requirements rather than silently choosing behavior. Export report.md at repo root after every phase; never commit it. Operational YAML is tracked in private Git, secrets, rclone.conf, logs, reports and temporary files are not. Out of scope: per-job schedules, daemon, parallel jobs, push, custom crypto/transfer engine, resume, tree version history, advanced retention, GUI, additional providers, forced overwrite.
+
+## Approved Phase 3 decisions
+
+- **OQ-P3-01**. Use only /etc/fstab for expected mount identity. Require one supported exact declaration per required_mount. Compare Linux mountinfo target, type, filesystem root, device and mount ID with the declaration and open directory handles. Match disk identity by block device (resolve UUID uniquely) or match the exact CIFS server and share. Check accessibility and repeat identity checks around operations. Reject missing, ambiguous, unsupported, redirected or inconsistent storage. No YAML identity extensions. Backup Manager never manages filesystems, mounts, repairs or fstab. Phase 7 workstation_setup must back up fstab before changes, add only missing managed entries, keep compliant and unrelated entries, reject conflicts without overwriting, validate the result and converge idempotently.
+- **OQ-P3-02**. Require an existing real directory strictly below every required mount for source, destination and Phase 4 restore. Reject roots and traversal in configuration and preflight, reject symlink components at runtime. Pin directories and use descriptor-relative child paths. A bare descriptor with --links can look empty. Changes inside a subprocess, nested or aliased mounts, stale server data, network loss and blocked I/O remain risks. A UNC name does not authenticate a server.
+- **OQ-P3-03**. Use native rclone tree checks. No independent SHA-256 inventory or integrity database. Phase 4 must verify restored trees against the available backup. This cannot prove equality with a historical source.
+- **OQ-P3-04**. Install validates configuration, fstab declarations and required tools before modifying the user crontab. Maintain one marked line with absolute shared Python, script and configuration paths. Reinstallation updates its schedule only when needed. Preserve comments, environment and unrelated jobs. Reject ambiguous ownership and surface read/write failures. Simulate in development. Activation belongs to Phase 6.
+- **OQ-P3-05**. Validate each new local TGZ, compute SHA-256, transfer and, when enabled, compare destination bytes before manifest publication. Validate the published manifest. For historical retention inspect only listing and manifest metadata, including job, filename, timestamp, format, version, digest syntax, archive presence and size. Same-size corruption can escape detection. Never download historical archive content solely for retention. Phase 4 must check the full SHA-256 before restore.
+- **OQ-P3-06**. Only workstation_setup provisions or upgrades system and Python dependencies. Phase 7 must provision official-distribution rclone and all prerequisites including the shared $HOME/.venv, requirements files, cron, mount utilities, op and configured hook tools. Check capabilities required by the command before operational side effects. Direct failures to workstation_setup. Report rclone version without pinning one.
+- **OQ-P3-07**. Maintain an independent secure rclone.conf copy in 1Password, always outside Git. Phase 7 workstation_setup must restore only when absent with owner-only permissions. Never overwrite an existing local file automatically. Define an operator-approved, versioned refresh after OAuth or configuration changes, with private handling, read-back validation and rollback to the last good copy. Phase 8 must test recovery on a separate host without LNX or access to backup destinations, before testing data recovery.
+- **OQ-P3-08**. Evaluate historical pairs independently per destination. Warn and preserve missing counterparts, invalid markers, mismatches and other inconsistent pairs while expiring unrelated eligible pairs. Require positive retention, a successfully verified new pair, complete reliable listing and continued mount safety. Keep the new pair and at least one valid backup. Stop on deletion failure. Partial deletion may leave a protected orphan.

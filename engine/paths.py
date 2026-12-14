@@ -1,6 +1,8 @@
 import os
 from pathlib import Path
 
+from . import mounts
+
 
 def parse_path(value, remote=False):
     if (not value or value != value.strip() or not value.isprintable()
@@ -25,10 +27,11 @@ def overlaps(a, b):
 
 def check_access(path, mount, *, destination=False):
     """Check existing directories without creating missing destination paths."""
-    if mount:
-        if (mount.resolve(strict=True) != mount or not mount.is_mount()
-                or not mount.is_dir() or not os.access(mount, os.R_OK | os.X_OK)):
-            raise OSError("Required mount unavailable")
+    if not path.is_absolute() or ".." in path.parts or path == Path("/"):
+        raise OSError("Unsafe path")
+    if mount and (path == mount or not path.is_relative_to(mount)):
+        raise OSError("Outside required mount child")
+    expected = mounts.live(mount, path) if mount else None
     # Reject redirected components and dangling links, including missing targets.
     current = Path("/")
     for part in path.parts[1:]:
@@ -36,17 +39,21 @@ def check_access(path, mount, *, destination=False):
         try:
             child.lstat()
         except FileNotFoundError:
-            if destination:
+            if destination and not mount:
                 break
             raise
         if child.is_symlink() or not child.is_dir():
             raise OSError("Unsafe directory")
         current = child
-    if mount and not current.is_relative_to(mount):
-        raise OSError("Outside required mount")
+    if mount:
+        if current.stat().st_dev != expected[3] or not os.access(mount, os.R_OK | os.X_OK):
+            raise OSError("Mount inaccessible or changed")
+        with os.scandir(current) as entries:
+            next(entries, None)
     flags = os.R_OK | os.X_OK | (os.W_OK if destination else 0)
     if not os.access(current, flags):
         raise OSError("Directory inaccessible")
+    return expected
 
 
 def preflight(job, destination):

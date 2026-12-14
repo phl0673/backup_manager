@@ -10,3 +10,11 @@
 8. Disaster Recovery — QG7 recover config/credentials and restore from another compatible machine without original LNX. Document evidence and limitations.
 
 Each phase requires review of report.md and explicit approval before advancing. Unit and integration tests plus real infrastructure evidence where applicable. No phase is passed merely because code exists. Definition of Done: all requirements and applicable gates pass, real encrypted backup and restoration demonstrated, deployment and disaster recovery validated, documentation complete.
+
+## Approved dependencies between phases
+
+- Phase 3 applies OQ-P3-01 and OQ-P3-02 mount identity and real child rules, OQ-P3-03 native verification, OQ-P3-04 simulated cron installation, OQ-P3-05 metadata-only historical checks, OQ-P3-06 capability checks and OQ-P3-08 isolated retention. OQ-P3-07 is a documented recovery requirement only.
+- Phase 4 enforces OQ-P3-02 on mounted restore paths, OQ-P3-03 mandatory native comparison with the available tree (no historical proof) and OQ-P3-05 full snapshot SHA-256.
+- Phase 6 activates cron and validates real schedules, preservation and idempotence under OQ-P3-04.
+- Phase 7 workstation_setup owns OQ-P3-01 idempotent fstab provisioning with backup, conflict rejection, preservation and validation, OQ-P3-06 official rclone and all system and shared Python dependencies, and OQ-P3-07 1Password recovery of missing rclone.conf with owner-only access and controlled refresh. Never overwrite an existing configuration.
+- Phase 8 proves OQ-P3-07 recovery independent of LNX and backup destinations, then validates disaster recovery.

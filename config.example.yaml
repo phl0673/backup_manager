@@ -17,7 +17,7 @@ jobs:
         path: Backups/Documents
   - name: photos
     enabled: false
-    source: /mnt/photos
+    source: /mnt/photos/library
     required_mount: /mnt/photos
     mode: mirror
     format: tree

@@ -134,6 +134,8 @@ class Validator:
         if not remote and not mount and any(
                 path.is_relative_to(base) for base in ("/mnt", "/media", "/run/media")):
             self.errors.append(f"{at}.required_mount is required under common mount roots")
+        if mount and path == mount:
+            self.errors.append(f"{at}.{key} must be below required_mount")
         if mount and not path.is_relative_to(mount):
             self.errors.append(f"{at}.{key} outside required_mount")
         source = key == "source"

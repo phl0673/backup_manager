@@ -1,0 +1,266 @@
+import json
+import logging
+import os
+import re
+import shutil
+import signal
+import tempfile
+import time
+import uuid
+from contextlib import contextmanager
+from pathlib import Path
+
+from . import dependencies, snapshot
+from .commands import Rclone, filters, hooks
+from .credentials import private
+from .paths import overlaps
+from .runtime import Busy, Exit, Outcome, Report, exclusive_lock, redact
+from .storage import Guard
+
+ROOT = Path(__file__).resolve().parents[1]
+LOCK = Path.home() / ".backup-manager.lock"
+
+
+def combine(items):
+    states = {item.status for item in items if item.status != "SKIPPED"}
+    if not states or states == {"SUCCESS"}:
+        return "SUCCESS"
+    return "FAILED" if states == {"FAILED"} else "PARTIAL"
+
+
+def transfer(job, dest, guard, source, pair, dry, result):
+    result.status = "FAILED"
+    result.error = "Storage or credential preflight failed"
+    local = guard.bind(dest.path, dest.required_mount, True) if dest.dest == "local" else None
+    remote = Rclone(guard, dest, local)
+    result.verification = "PLANNED" if job.verify else "DISABLED"
+    if job.mode == "snapshot":
+        result.plan = "Create, validate and copy TGZ, then publish manifest"
+        result.error = "Snapshot publication or integrity check failed"
+        if dry:
+            names = snapshot.listing(remote)
+            result.retention = "DISABLED"
+            if job.verify and job.retention_days:
+                result.retention = "Potential expired pairs pending verification"
+                result.deletes = sum(days is not None and days >= job.retention_days and
+                                     stem + ".tgz" in names and stem + ".json" in names
+                                     for stem, _, days in snapshot.candidates(job, names))
+        else:
+            snapshot.publish(job, remote, result, pair)
+    else:
+        mirror = job.mode == "mirror"
+        action = "sync" if mirror else "copy"
+        result.plan = action
+        options = ["--links", *filters(job)]
+        result.error = "Tree transfer failed"
+        remote.run(action, source, remote.root, *options,
+                   *(["--delete-after"] if mirror else []),
+                   *(["--dry-run"] if dry else []), stats=result)
+        if job.verify and not dry:
+            result.error = "Tree verification failed"
+            result.verification = "FAILED"
+            remote.run("check", source, remote.root, "--download", *options,
+                       *([] if mirror else ["--one-way"]))
+            result.verification = "SUCCESS"
+    result.status = "SUCCESS"
+    result.error = None
+
+
+def destinations(job, guard, source, pair, dry, outcome, report):
+    for dest, result in zip(job.destinations, outcome.destinations):
+        try:
+            with Guard(guard) as child:
+                transfer(job, dest, child, source, pair, dry, result)
+        except Exception:
+            result.status = "FAILED"
+            report.issue(f"{job.name}/{dest.name} {result.error}", error=True)
+        for warning in result.warnings:
+            report.issue(f"{job.name}/{dest.name} {warning}")
+        logging.info("%s/%s %s", redact(job.name), redact(dest.name), result.status)
+
+
+def execute(job, guard, source, stage, dry, outcome, report):
+    if dry:
+        if job.hooks["pre_backup"] or job.hooks["post_backup"]:
+            report.issue("Hooks skipped. Hook-generated data unavailable")
+        if job.format == "tgz":
+            report.issue("Archive, space and integrity checks skipped. Retention estimates only")
+        destinations(job, guard, source, None, True, outcome, report)
+        return
+    guard.check()
+    try:
+        if not hooks(job, "pre_backup", outcome):
+            outcome.error = "Preparation failed"
+            return
+        guard.check()
+        if job.format == "tgz":
+            pair = snapshot.create(job, guard, source, stage)
+        else:
+            destinations(job, guard, source, None, False, outcome, report)
+    finally:
+        if not hooks(job, "post_backup", outcome):
+            outcome.error = "Cleanup hook failed"
+    if job.format == "tgz":
+        destinations(job, guard, source, pair, False, outcome, report)
+
+
+def jobs(config, selected, dry, report):
+    for job in config.jobs:
+        if selected and job.name != selected:
+            continue
+        outcome = Outcome(job.name, "SKIPPED")
+        report.jobs.append(outcome)
+        if not job.enabled:
+            continue
+        outcome.status = "FAILED"
+        outcome.destinations = [Outcome(d.name, "SKIPPED") for d in job.destinations]
+        try:
+            with Guard() as guard:
+                source = guard.bind(job.source, job.required_mount)
+                stage = None
+                if job.format == "tgz" and not dry:
+                    stage = guard.enter_context(staging())
+                execute(job, guard, source, stage, dry, outcome, report)
+        except KeyboardInterrupt:
+            outcome.error = "Interrupted"
+            if any(d.status == "SUCCESS" for d in outcome.destinations):
+                outcome.status = "PARTIAL"
+            raise
+        except Exception:
+            outcome.error = "Source, staging or archive operation failed"
+        outcome.status = combine(outcome.destinations)
+        if outcome.error:
+            report.issue(f"{job.name} {outcome.error}", error=True)
+            outcome.status = ("PARTIAL" if any(d.status == "SUCCESS" for d in outcome.destinations)
+                              else "FAILED")
+    if not any(j.status != "SKIPPED" for j in report.jobs):
+        report.issue("No enabled job selected")
+        return "SUCCESS", "skipped"
+    return combine(report.jobs), "completed"
+
+
+def directory(name):
+    path = ROOT / name
+    path.mkdir(mode=0o700, exist_ok=True)
+    private(path, True)
+    return path
+
+
+@contextmanager
+def staging():
+    with tempfile.TemporaryDirectory(prefix="snapshot-", dir=directory("tmp")) as name:
+        path = Path(name)
+        (path / ".backup-manager").touch(mode=0o600, exist_ok=False)
+        yield path
+
+
+def cleanup():
+    for path in directory("tmp").iterdir():
+        if re.fullmatch("snapshot-[a-z0-9_]{8}", path.name):
+            private(path, True)
+            marker = path / ".backup-manager"
+            if marker.exists():
+                private(marker)
+                shutil.rmtree(path)
+
+
+def records(folder="reports"):
+    suffix = "json" if folder == "reports" else "log"
+    return sorted((p for p in (ROOT / folder).glob("*." + suffix)
+                   if re.fullmatch(r"\d{19}-[a-f0-9]{32}", p.stem) and not p.is_symlink()),
+                  reverse=True)
+
+
+def prune(days):
+    if days:
+        for folder in ("reports", "logs"):
+            for path in records(folder)[1:]:
+                if time.time() - path.stat().st_mtime >= days * 86400:
+                    path.unlink(missing_ok=True)
+
+
+def show(action):
+    try:
+        paths = records()
+        for path in paths[:1] if action == "status" else paths:
+            private(path)
+            print(json.dumps(json.loads(path.read_text()), indent=2))
+        if not paths:
+            print("No executions")
+        return Exit.OK
+    except (ValueError, OSError):
+        return Exit.FAILED
+
+
+def interrupt(signum, frame):
+    raise KeyboardInterrupt
+
+
+def safe_paths(config):
+    for job in config.jobs:
+        paths = [job.source, *(d.path for d in job.destinations if d.dest == "local")]
+        if any(overlaps(path, state) for path in paths for state in (ROOT, LOCK)):
+            print("Unsafe overlap with application or lock")
+            return False
+    return True
+
+
+def run(config, selected, dry):
+    if not safe_paths(config):
+        return Exit.INVALID
+    if selected and not any(j.name == selected for j in config.jobs):
+        print("Unknown job")
+        return Exit.INVALID
+    try:
+        version = dependencies.check(config, selected, dry)
+    except dependencies.DependencyError as exc:
+        print(str(exc))
+        return Exit.FAILED
+    report = Report("dry-run" if dry else "backup", rclone_version=version)
+    name = f"{time.time_ns()}-{uuid.uuid4().hex}"
+    logger = logging.getLogger()
+    old_level = logger.level
+    previous = signal.signal(signal.SIGTERM, interrupt)
+    handler = None
+    try:
+        path = directory("reports") / (name + ".json")
+        handler = logging.FileHandler(directory("logs") / (name + ".log"), mode="x")
+        os.fchmod(handler.stream.fileno(), 0o600)
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+        logger.addHandler(handler)
+        logger.setLevel(logging.INFO)
+        logging.info("Started %s", report.operation)
+        try:
+            with exclusive_lock(LOCK):
+                if not dry:
+                    cleanup()
+                status, disposition = jobs(config, selected, dry, report)
+            code = Exit.OK if status == "SUCCESS" else Exit.FAILED
+        except Busy:
+            report.issue("Operation already running")
+            status, disposition, code = "FAILED", "rejected", Exit.BUSY
+        except KeyboardInterrupt:
+            report.issue("Execution interrupted", error=True)
+            completed = any(d.status == "SUCCESS" for job in report.jobs for d in job.destinations)
+            status = "PARTIAL" if completed else "FAILED"
+            disposition, code = "interrupted", Exit.FAILED
+        except OSError:
+            report.issue("Lock or private staging unavailable", error=True)
+            status, disposition, code = "FAILED", "aborted", Exit.FAILED
+        raw = report.finish(status, disposition=disposition)
+        with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", delete=False) as temp:
+            temp.write(raw)
+        os.replace(temp.name, path)
+        logging.info("Finished %s", status)
+        print(raw)
+        prune(config.log_retention_days)
+        return code
+    except OSError:
+        print("Execution records unavailable")
+        return Exit.FAILED
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+        if handler:
+            logger.removeHandler(handler)
+            handler.close()
+        logger.setLevel(old_level)

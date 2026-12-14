@@ -42,11 +42,12 @@ class Fixtures(unittest.TestCase):
         self.assertFalse((self.target / "new").exists())
 
     def test_mock_mounts(self):
-        with patch.object(Path, "is_mount", return_value=True) as mounted:
-            self.check(self.source, self.target)
-            self.assertEqual(mounted.call_count, 2)
+        with patch("engine.paths.mounts.live", return_value=(1, "disk", "ext4", self.root.stat().st_dev)):
+            self.check(self.root)
+            with self.assertRaises(FileNotFoundError):
+                self.check(self.root, self.root)
             with patch("os.access", return_value=False), self.assertRaises(OSError):
-                self.check(self.source, self.target)
+                self.check(self.root)
             with patch("os.access", side_effect=[True, False]), self.assertRaises(OSError):
                 self.check()
 
@@ -132,8 +133,8 @@ jobs:
         cases = [
             ("backup", "validate --config config.example.yaml", 0),
             ("backup", "validate --config missing.yaml", 2),
-            ("backup", "install", 3), ("backup", "status", 3), ("backup", "history", 3),
-            ("backup", "run", 3), ("backup", "run docs --dry-run", 3),
+            ("backup", f"install --config {self.root}/absent.yaml", 2), ("backup", "status", 0), ("backup", "history", 0),
+            ("backup", "run --config missing.yaml", 2), ("backup", "run docs --dry-run --config missing.yaml", 2),
             ("restore", "list docs", 3),
             ("restore", "run docs --date 2025-01-01 --from a --target b --dry-run", 3),
             ("restore", "run docs --latest", 3),
@@ -147,7 +148,7 @@ jobs:
                 self.assertEqual(result.returncode, expected, result.stderr)
                 if expected == 3:
                     self.assertIn("not implemented", result.stderr)
-                if expected == 0:
+                if expected == 0 and args.startswith("validate"):
                     self.assertIn("WARNING", result.stderr)
 
     def test_yaml_error_privacy(self):

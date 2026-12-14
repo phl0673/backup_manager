@@ -63,6 +63,11 @@ class Outcome:
     bytes: int | None = None
     verification: str | None = None
     purged: int | None = None
+    warnings: list[str] = field(default_factory=list)
+    deletes: int | None = None
+    retention: str | None = None
+    error: str | None = None
+    plan: str | None = None
     hooks: dict[str, str] = field(default_factory=dict)
     destinations: list["Outcome"] = field(default_factory=list)
 
@@ -70,6 +75,7 @@ class Outcome:
 @dataclass
 class Report:
     operation: str
+    rclone_version: str | None = None
     started: str = field(default_factory=now)
     jobs: list[Outcome] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
@@ -81,10 +87,20 @@ class Report:
         (self.errors if error else self.warnings).append(safe)
         logging.log(logging.ERROR if error else logging.WARNING, safe)
 
-    def finish(self, status, *, disposition="completed"):
+    def finish(self, status, *, disposition="completed", secrets=()):
         if status not in ("SUCCESS", "PARTIAL", "FAILED"):
             raise ValueError("Invalid execution status")
         result = asdict(self)
         result["duration_seconds"] = monotonic() - result.pop("_start")
         result.update(status=status, disposition=disposition, ended=now())
-        return json.dumps(result, ensure_ascii=True)
+
+        def clean(value):
+            if isinstance(value, dict):
+                return {redact(key, secrets): clean(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [clean(item) for item in value]
+            if isinstance(value, str):
+                return redact(value, secrets)
+            return value
+
+        return json.dumps(clean(result), ensure_ascii=True)
