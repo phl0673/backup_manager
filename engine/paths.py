@@ -27,7 +27,7 @@ def overlaps(a, b):
     return a.is_relative_to(b) or b.is_relative_to(a)
 
 
-def check_access(path, mount, *, destination=False):
+def check_access(path, mount, *, destination=False, managed=None):
     """Check existing directories without creating missing destination paths."""
     if not path.is_absolute() or ".." in path.parts or path == Path("/"):
         raise OSError("Unsafe path")
@@ -41,7 +41,7 @@ def check_access(path, mount, *, destination=False):
         try:
             child.lstat()
         except FileNotFoundError:
-            if destination and not mount:
+            if destination and (not mount or managed and current.is_relative_to(managed)):
                 break
             raise
         if child.is_symlink() or not child.is_dir():

@@ -12,6 +12,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
+from .commands import unique_object
 from .storage import FLAGS, identity, open_directory
 
 
@@ -138,14 +139,20 @@ def inspect_archive(archive, path):
     return validate(entries)
 
 
-def tree_entries(remote, local, dry):
-    items = json.loads(remote.run("lsjson", remote.root, "-R", "--links"))
+def tree_entries(remote, local, dry, source=None, options=(), *, defer=False, missing=False):
+    raw = remote.run("lsjson", source or remote.root, "-R", "--links", *options, missing=missing)
+    items = json.loads(raw, object_pairs_hook=unique_object)
+    if not isinstance(items, list):
+        raise Rejected("Invalid recursive listing")
     entries = {}
     for item in items:
+        if (not isinstance(item, dict) or not isinstance(item.get("Path"), str)
+                or type(item.get("IsDir")) is not bool or type(item.get("Size")) is not int):
+            raise Rejected("Incomplete tree metadata")
         name = item["Path"]
         path = relative(name)
         size = item["Size"]
-        if type(item["IsDir"]) is not bool or type(size) is not int:
+        if item.get("Name", path.name) != path.name:
             raise Rejected("Incomplete tree metadata")
         if item["IsDir"]:
             entry = Entry("dir")
@@ -166,7 +173,7 @@ def tree_entries(remote, local, dry):
         if path in entries:
             raise Rejected("Ambiguous tree member")
         entries[path] = entry
-    return validate(entries, dry)
+    return entries if defer else validate(entries, dry)
 
 
 def space(path, size):
@@ -197,16 +204,17 @@ def collisions(root, entries, tree, known=None):
     return found
 
 
-def make_root(root, guard):
+def make_root(root, guard, result):
     """Create missing unmounted components relative to the pinned ancestor."""
     created = not root.exists()
     if created:
-        base = max(guard.pins, key=lambda p: len(p.parts))
+        base = max((p for p in guard.pins if root.is_relative_to(p)), key=lambda p: len(p.parts))
         fd = open_directory(base)
         try:
             guard.check()
             for part in root.relative_to(base).parts:
                 os.mkdir(part, 0o700, dir_fd=fd)
+                result.target_modified = True
                 child = os.open(part, FLAGS, dir_fd=fd)
                 os.close(fd)
                 fd = child
@@ -263,40 +271,62 @@ class Directories:
             os.close(fd)
 
 
-def copy_tree_file(remote, name, output, guard, size):
-    fd = os.open(output.parent, FLAGS)
-    try:
-        guard.fds.append(fd)
-        try:
-            # Only regular files reach copyto. --links misclassifies its bare fd parent.
-            remote.run("copyto", remote.file(name.as_posix()), f"/proc/self/fd/{fd}/data",
-                       "--ignore-times")
-        finally:
-            guard.fds.remove(fd)
-        info = os.stat("data", dir_fd=fd, follow_symlinks=False)
-        if (not stat.S_ISREG(info.st_mode) or info.st_size != size
-                or not os.path.samestat(info, output.lstat())):
-            raise Rejected("Unexpected transferred file")
-    finally:
-        os.close(fd)
+def staged_files(stage, entries, guard):
+    """Bind the verified regular files to their observed identities before publication."""
+    guard.pin(stage)
+    dirs = Directories(stage, guard, {})
+    observed = {}
+    for name, entry in entries.items():
+        if entry.kind == "file":
+            with dirs.open(name.parent) as (fd, _):
+                info = os.stat(name.name, dir_fd=fd, follow_symlinks=False)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != entry.size:
+                    raise Rejected("Unexpected transferred file")
+                observed[name] = info
+    return dirs, observed
 
 
-def publish_leaf(output, target, confirmed):
+def copy_tree_file(staged, name, output):
+    dirs, observed = staged
+    with dirs.open(name.parent) as (fd, _):
+        handle = os.open(name.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        with os.fdopen(handle, "rb") as src:
+            info = os.fstat(handle)
+            expected = observed[name]
+            if not os.path.samestat(info, expected) or info.st_ctime_ns != expected.st_ctime_ns:
+                raise Rejected("Staged file changed")
+            with output.open("xb") as dst:
+                shutil.copyfileobj(src, dst)
+            if output.stat().st_size != expected.st_size or os.fstat(handle).st_ctime_ns != info.st_ctime_ns:
+                raise Rejected("Staged file changed during copy")
+            os.utime(output, ns=(info.st_atime_ns, info.st_mtime_ns))
+
+
+def publish_leaf(output, target, confirmed, aliases=None):
     if confirmed is None:
         # Reserve a new name exclusively even on filesystems without hard links.
         handle = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         try:
             info = os.fstat(handle)
-            confirmed = info.st_dev, info.st_ino
+            confirmed = info.st_dev, info.st_ino, info.st_ctime_ns
         finally:
             os.close(handle)
-    info = target.lstat()
-    if (info.st_dev, info.st_ino) != confirmed[:2]:
-        raise Rejected("Overwrite target changed")
-    os.replace(output, target)
+    fd = os.open(target, os.O_PATH | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        expected = aliases.get(confirmed, confirmed) if aliases else confirmed
+        if (info.st_dev, info.st_ino, info.st_ctime_ns) != expected:
+            raise Rejected("Overwrite target changed")
+        os.replace(output, target)
+        if info.st_nlink > 1 and aliases is not None:
+            # Removing this name also changes ctime on the other confirmed names.
+            after = os.fstat(fd)
+            aliases[confirmed] = after.st_dev, after.st_ino, after.st_ctime_ns
+    finally:
+        os.close(fd)
 
 
-def extract(archive, entries, root, guard, result, confirmed, new_root, known, remote=None):
+def extract(archive, entries, root, guard, result, confirmed, new_root, known, staged=None):
     """Merge a validated TGZ or tree through short-lived pinned parent handles."""
     dirs = Directories(root, guard, known)
     created = [Path(".")] if new_root else []
@@ -307,11 +337,13 @@ def extract(archive, entries, root, guard, result, confirmed, new_root, known, r
         with dirs.open(name.parent) as (_, parent):
             if name not in known:
                 (parent / name.name).mkdir(mode=0o700)
+                result.target_modified = True
                 created.append(name)
         with dirs.open(name):
             pass
     guard.check()
     originals = {}
+    aliases = {}
     for name, entry in sorted(entries.items(), key=lambda item: item[1].kind != "file"):
         if entry.kind == "dir":
             continue
@@ -319,15 +351,18 @@ def extract(archive, entries, root, guard, result, confirmed, new_root, known, r
             target = parent / name.name
             # Keep replacements and rclone's in-progress file private on the target filesystem.
             staging = (tempfile.TemporaryDirectory(dir=parent, prefix=".restore-")
-                       if name in confirmed or (remote and entry.kind == "file") else nullcontext())
+                       if name in confirmed or (staged and entry.kind == "file") else nullcontext())
             with staging as work:
+                if work:
+                    result.target_modified = True
                 output = Path(work) / "data" if work else target
                 if entry.kind == "file":
-                    if remote:
-                        copy_tree_file(remote, name, output, guard, entry.size)
+                    if staged:
+                        copy_tree_file(staged, name, output)
                     else:
                         with archive.extractfile(entry.member) as src:
                             handle = os.open(output, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                            result.target_modified = True
                             with os.fdopen(handle, "wb") as dst:
                                 shutil.copyfileobj(src, dst)
                                 dst.flush()
@@ -336,6 +371,7 @@ def extract(archive, entries, root, guard, result, confirmed, new_root, known, r
                 elif entry.kind == "link":
                     links(entries, root, name)
                     output.symlink_to(entry.link)
+                    result.target_modified = True
                 else:
                     ref = Path(entry.link)
                     with dirs.open(ref.parent) as (_, origin):
@@ -343,10 +379,11 @@ def extract(archive, entries, root, guard, result, confirmed, new_root, known, r
                         if not os.path.samestat(source.lstat(), originals[ref]):
                             raise Rejected("Hard link source changed")
                         os.link(source, output, follow_symlinks=False)
+                        result.target_modified = True
                 if entry.member and entry.kind == "link":
                     metadata(output, entry.member, result)
                 if work:
-                    publish_leaf(output, target, confirmed.get(name))
+                    publish_leaf(output, target, confirmed.get(name), aliases)
                 if entry.kind == "file":
                     originals[name] = target.lstat()
                 result.files += 1

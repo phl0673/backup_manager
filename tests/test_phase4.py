@@ -147,16 +147,17 @@ class Real(RestoreFixture):
         stem = item["id"]
         newer = "docs-" + item["timestamp"] + "-" + "f"*32
         for ext in (".json", ".tgz"):
-            shutil.copyfile(self.dest / (stem + ext), self.dest / (newer + ext))
+            shutil.copyfile(self.snap / (stem + ext), self.snap / (newer + ext))
         self.cli("--latest", expected=1)
         self.cli("--id", stem, "--dry-run")
         self.cli("--id", stem+".tgz", expected=1)
         self.cli("--id", newer)
         shutil.rmtree(self.target)
         for ext in (".json", ".tgz"):
-            (self.dest / (newer + ext)).unlink()
+            (self.snap / (newer + ext)).unlink()
+        (self.src / "sub/file").write_text("new revision")
         self.invoke()
-        latest = max(self.dest.glob("*.tgz"))
+        latest = max(self.snap.glob("*.tgz"))
         stamp = json.loads(latest.with_suffix(".json").read_text())["timestamp"]
         latest.write_bytes(b"x" * latest.stat().st_size)
         for selector, value in (("--date", stamp), ("--id", latest.stem)):
@@ -164,6 +165,7 @@ class Real(RestoreFixture):
             self.assertFalse(self.target.exists())
         result = self.cli("--latest")
         self.assertTrue(result["fallback"])
+        self.assertEqual((self.target / "sub/file").read_text(), "private contents")
         self.assertEqual(result["backup_id"], stem)
         self.assertEqual(result["backup_timestamp"], item["timestamp"])
         self.assertEqual(result["rejected_candidates"][0]["id"], latest.stem)
@@ -200,16 +202,18 @@ class Real(RestoreFixture):
         (self.target / "keep").touch()
         self.assertFalse(self.cli(job=job)["target_modified"])
         self.assertTrue((self.target / "keep").exists())
-        (self.dest / "added").touch()
+        (self.mirror / "added").touch()
         self.cli(job=job, expected=1)
-        marker = tree.directory(self.dest) / tree.MARKER
+        marker = tree.directory(self.mirror) / tree.MARKER
         marker.write_bytes(b"bad")
         self.cli(job=job, expected=1)
 
     def test_mirror_and_copy(self):
-        (self.dest / "extra").write_bytes(b"old")
-        marker = tree.directory(self.dest) / tree.MARKER
         for mode, count, size in (("copy", 3, 27), ("mirror", 2, 24)):
+            path = self.copied if mode == "copy" else self.mirror
+            marker = tree.directory(path) / tree.MARKER
+            self.invoke(self.tree(mode))
+            (path / "extra").write_bytes(b"old")
             self.invoke(self.tree(mode))
             data = json.loads(marker.read_text())
             self.assertEqual((data["files"], data["bytes"]), (count, size))
@@ -220,7 +224,7 @@ class Real(RestoreFixture):
         job = self.tree(destinations=(replace(self.disk, crypt=True),))
         with self.synthetic_op():
             self.invoke(job)
-            marker, = tree.directory(self.dest).iterdir()
+            marker, = tree.directory(self.dest / "crypt/mirror_tree/docs").iterdir()
             self.assertNotEqual(marker.name, tree.MARKER)
             self.assertTrue(marker.read_bytes().startswith(b"RCLONE"))
             self.cli(action="list", job=job)
@@ -229,43 +233,48 @@ class Real(RestoreFixture):
             self.cli(job=job)
 
     def test_tree_failures(self):
-        marker = tree.directory(self.dest) / tree.MARKER
+        marker = tree.directory(self.mirror) / tree.MARKER
         job = self.tree()
         original = Rclone.run
 
         def fault(remote, action, *args, **kwargs):
-            if action == failure:
+            if action == failure and (action != "cat" or not marker.exists() or changed[0]):
                 if action == "sync":
                     raise KeyboardInterrupt
                 raise RemoteError()
+            if action == "sync":
+                changed[0] = True
             return original(remote, action, *args, **kwargs)
 
         self.invoke(job)
         for failure in ("deletefile", "sync", "check", "copyto", "cat"):
             with self.subTest(failure=failure):
+                changed = [False]
                 if not marker.exists():
+                    self.invoke(job, expected=1)
+                    self.mirror.rename(self.base / ("interrupted-" + failure))
                     self.invoke(job)
-                before = (self.dest / "sub/file").read_bytes()
+                before = (self.mirror / "sub/file").read_bytes()
                 (self.src / "sub/file").write_text(failure)
                 with patch.object(Rclone, "run", fault):
                     self.invoke(job, expected=1)
                 if failure == "deletefile":
                     self.assertTrue(marker.exists())
-                    self.assertEqual((self.dest / "sub/file").read_bytes(), before)
+                    self.assertEqual((self.mirror / "sub/file").read_bytes(), before)
                 else:
                     self.assertFalse(marker.exists())
 
     def test_destination_marker_isolation_and_conflicts(self):
         second = replace(self.disk, name="second", path=self.base/"two")
         job = self.tree(destinations=(self.disk, second))
-        conflict = tree.directory(self.dest)
-        conflict.mkdir()
+        conflict = tree.directory(self.mirror)
+        conflict.mkdir(parents=True)
         (conflict/"unrelated").write_bytes(b"keep")
         self.invoke(job, expected=1)
         self.assertEqual(self.report["status"], "PARTIAL")
         self.assertEqual((conflict/"unrelated").read_bytes(), b"keep")
-        self.assertFalse(list(self.dest.iterdir()))
-        self.assertTrue((tree.directory(second.path)/tree.MARKER).exists())
+        self.assertFalse(self.mirror.exists())
+        self.assertTrue((tree.directory(second.path / "plain/mirror_tree/docs")/tree.MARKER).exists())
         self.cli("--from", "second", job=job)
         self.assertEqual((self.target/"sub/file").read_bytes(), (self.src/"sub/file").read_bytes())
 
@@ -327,13 +336,13 @@ class FailureSafety(RestoreFixture):
         self.target.rename(original)
         self.target.write_text("replacement")
         self.assertRaises(recovery.Rejected, recovery.publish_leaf, original, self.target,
-                          (info.st_dev, info.st_ino))
+                          (info.st_dev, info.st_ino, info.st_ctime_ns))
         self.assertEqual(self.target.read_text(), "replacement")
         self.assertRaises(FileExistsError, recovery.publish_leaf, original, self.target, None)
 
     def test_metadata_path_conflicts(self):
         from engine.paths import parse_path
-        self.assertRaises(ValueError, parse_path, str(tree.directory(self.dest)))
+        self.assertRaises(ValueError, parse_path, str(tree.directory(self.mirror)))
         self.assertRaises(ValueError, parse_path, str(tree.directory(Path("remote"))), True)
         self.target.mkdir()
         child = self.target / "child"
@@ -355,7 +364,8 @@ class FailureSafety(RestoreFixture):
         remote.run.return_value = b"[]"
         meta.run.side_effect = [b"", b'[{"Name":"current.json","Size":123,"IsDir":false}]', b"", b"[]"]
         with patch.object(tree, "read_marker", return_value={"wrong": True}):
-            self.assertRaises(ValueError, tree.publish, remote, meta, self.job, self.base)
+            remote.destination.crypt = False
+            self.assertRaises(ValueError, tree.publish, remote, meta, self.job, self.base, Outcome("disk", "FAILED"), None)
         self.assertIn("deletefile", [call.args[0] for call in meta.run.call_args_list])
 
     def test_drive_sibling_without_network(self):
@@ -363,6 +373,7 @@ class FailureSafety(RestoreFixture):
         dest = replace(self.disk, path=Path("backup/docs"), dest="gdrive", crypt=True)
         with Guard() as guard:
             remote = Mock(guard=guard, destination=dest, env={}, root="bmcrypt:")
+            remote.run.return_value = b"[]"
             with tree.sidecar(remote) as meta:
                 self.assertEqual(meta.env["RCLONE_CONFIG_BMCRYPT_REMOTE"],
                                  "gdrive:" + str(tree.directory(dest.path)))
@@ -370,14 +381,15 @@ class FailureSafety(RestoreFixture):
 
     def test_truncated_copy_preserves_target_and_closes_handles(self):
         from engine.storage import Guard
-        remote = Mock()
-        def copy(action, name, path, *args):
-            Path(path).touch()
-        remote.run.side_effect = copy
+        path = self.base / "truncated"
+        path.mkdir()
+        (path / "file").touch()
+        before = len(os.listdir("/proc/self/fd"))
         with Guard() as guard:
-            self.assertRaises(recovery.Rejected, recovery.copy_tree_file, remote, Path("file"),
-                              self.base / "data", guard, 1)
-            self.assertEqual(guard.fds, [])
+            self.assertRaises(recovery.Rejected, recovery.staged_files, path,
+                              {Path("file"): recovery.Entry("file", 1)}, guard)
+        self.assertEqual(len(os.listdir("/proc/self/fd")), before)
+        self.assertFalse(self.target.exists())
 
     def test_replaced_root(self):
         from engine.storage import Guard
@@ -401,12 +413,13 @@ class FailureSafety(RestoreFixture):
         self.assertTrue(result.warnings)
 
     def test_changed_marker_after_copy(self):
-        current = dict(timestamp="20240101T000000000000Z", files=1)
+        self.mirror.mkdir(parents=True)
+        current = dict(timestamp="20240101T000000000000Z", files=1, bytes=1)
         def run(remote, action, *args, **kwargs):
             if action == "lsjson":
                 return b'[{"Name":"f","Path":"f","Size":1,"IsDir":false}]'
-            if action == "copyto":
-                Path(args[1]).write_bytes(b"f")
+            if action == "copy":
+                (Path(args[1]) / "f").write_bytes(b"f")
         with patch("engine.tree.read", side_effect=[current, current, {}]), patch.object(Rclone, "run", run):
             result = self.cli(job=self.tree(), expected=1)
         self.assertEqual(result["status"], "PARTIAL")

@@ -8,11 +8,13 @@ from .recovery import Rejected
 
 def discover(job, remote, rejected=None, *, inspect_tree=True):
     names = snapshot.listing(remote, missing=False, links=True)
+    if job.format == "tgz":
+        snapshot.check_namespace(job, names)
     records, warnings = [], []
     recognized = set()
     for stem, stamp, days in snapshot.candidates(job, names):
         archive, marker = stem + ".tgz", stem + ".json"
-        recognized.update((archive, marker))
+        recognized.update((archive, marker, stem + ".corrupt.json"))
         data = ("invalid timestamp" if days is None or days < 0 else
                 snapshot.manifest(job, remote, names, archive, marker, stamp, strict=True))
         if isinstance(data, str):

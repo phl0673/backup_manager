@@ -33,6 +33,9 @@ class Fixture(unittest.TestCase):
         self.dest = self.base / "dest"
         self.src.mkdir()
         self.dest.mkdir()
+        self.snap = self.dest / "plain/snapshot_tgz/docs"
+        self.mirror = self.dest / "plain/mirror_tree/docs"
+        self.copied = self.dest / "plain/copy_tree/docs"
         (self.src / "sub").mkdir()
         (self.src / "sub/file").write_text("private contents")
         (self.src / "skip.log").touch()
@@ -156,18 +159,22 @@ class Local(Fixture):
     real_dependencies = True
 
     def test_tree(self):
-        (self.dest / "old").touch()
-        (self.dest / "skip.log").touch()
+        for mode in ("copy", "mirror"):
+            self.invoke(self.tree(mode))
+        for path in (self.mirror, self.copied):
+            (path / "old").touch()
+            (path / "skip.log").touch()
+        (self.src / "new").touch()
         result = self.invoke(self.tree(), True)
         self.assertEqual(result["deletes"], 1)
         self.assertTrue(self.report["rclone_version"].startswith("rclone v"))
-        self.assertFalse((self.dest / "sub").exists())
+        self.assertFalse((self.mirror / "new").exists())
         self.invoke(self.tree("copy"))
-        self.assertTrue((self.dest / "old").exists())
+        self.assertTrue((self.copied / "old").exists())
         self.invoke(self.tree())
-        self.assertFalse((self.dest / "old").exists())
-        self.assertTrue((self.dest / "skip.log").exists())
-        self.assertTrue((self.dest / "link").is_symlink())
+        self.assertFalse((self.mirror / "old").exists())
+        self.assertTrue((self.mirror / "skip.log").exists())
+        self.assertTrue((self.mirror / "link").is_symlink())
 
     def test_snapshot(self):
         other = self.base / "new"
@@ -180,8 +187,8 @@ class Local(Fixture):
         self.assertFalse(other.exists())
         self.invoke(job)
         self.assertTrue(flag.exists())
-        archive = next(self.dest.glob("*.tgz"))
-        self.assertEqual(archive.read_bytes(), (other / archive.name).read_bytes())
+        archive = next(self.snap.glob("*.tgz"))
+        self.assertEqual(archive.read_bytes(), (other / "plain/snapshot_tgz/docs" / archive.name).read_bytes())
         with tarfile.open(archive) as tar:
             self.assertTrue(tar.getmember("link").issym())
             self.assertNotIn("skip.log", tar.getnames())
@@ -214,9 +221,9 @@ class Local(Fixture):
 
     def test_retention(self):
         self.invoke()
-        old = next(self.dest.glob("*.tgz"))
+        old = next(self.snap.glob("*.tgz"))
         stamp = "20010101T000000000000Z"
-        archive = self.dest / ("docs-" + stamp + "-" + "a"*32 + ".tgz")
+        archive = self.snap / ("docs-" + stamp + "-" + "a"*32 + ".tgz")
         old.rename(archive)
         marker = old.with_suffix(".json")
         data = json.loads(marker.read_text())
@@ -229,7 +236,7 @@ class Local(Fixture):
         self.assertTrue(archive.exists())
         self.assertEqual(self.invoke()["purged"], 1)
         self.assertFalse(archive.exists())
-        damaged = next(self.dest.glob("*.tgz"))
+        damaged = next(self.snap.glob("*.tgz"))
         damaged.write_bytes(b"bad")
         self.assertTrue(self.invoke()["warnings"])
         self.assertTrue(damaged.exists())
@@ -241,13 +248,14 @@ class Local(Fixture):
         with patch("engine.snapshot.checksum", return_value="wrong"):
             result = self.invoke(expected=1)
         self.assertEqual(result["verification"], "FAILED")
-        self.assertFalse(list(self.dest.glob("*.json")))
+        self.assertFalse(list(self.snap.glob("*.json")))
 
 
 class Boundaries(Fixture):
     def test_external_output_and_transfer_failure(self):
         fake = self.base / "rclone"
-        backup.tree.directory(self.dest).mkdir()
+        backup.tree.directory(self.mirror).mkdir(parents=True)
+        self.mirror.mkdir()
         fake.write_text('#!/bin/sh\ncase "$1" in mkdir) exit 0;; lsjson) echo "[]"; exit 0;; esac\n'
                         "echo SENTINEL >&2\necho SENTINEL\nexit 9\n")
         fake.chmod(0o700)
@@ -287,9 +295,14 @@ class Boundaries(Fixture):
         self.assertEqual(remote.run.call_count, 1)
 
     def test_post_failure_and_tree_verification(self):
-        backup.tree.directory(self.dest).mkdir()
+        backup.tree.directory(self.mirror).mkdir(parents=True)
+        self.mirror.mkdir()
         hooks = dict(self.job.hooks, post_backup=(self.hook("raise SystemExit(1)"), self.hook("pass")))
-        with patch("engine.commands.Rclone.run", side_effect=[b"", b"[]", b"", b"", OSError()]):
+        def fail_check(action, *args, **kwargs):
+            if action == "check":
+                raise OSError()
+            return b"[]"
+        with patch("engine.commands.Rclone.run", side_effect=fail_check):
             result = self.invoke(self.tree(hooks=hooks), expected=1)
         self.assertEqual(result["verification"], "FAILED")
         self.assertEqual(self.result["hooks"]["post_backup.2"], "SUCCESS")
@@ -310,9 +323,9 @@ jobs:
     format: tree
     destinations: [{{name: b, dest: local, path: {self.base}/other, crypt: false}}]
 """)
-        with patch("engine.commands.Rclone.run") as command:
+        with patch("engine.commands.Rclone.run", return_value=b"[]") as command:
             self.assertEqual(main(argv=["run", "second", "--config", str(path), "--dry-run"]), 0)
-        self.assertEqual(command.call_count, 1)
+        self.assertEqual([call.args[0] for call in command.call_args_list if call.args[0] != "lsjson"], ["copy"])
         self.assertEqual(json.loads(self.output.getvalue())["jobs"][0]["name"], "second")
 
     def test_change_during_operation(self):
@@ -378,14 +391,16 @@ jobs:
         self.assertRaises(ValueError, snapshot.checksum, remote, "x")
 
     def test_tree_preparation_and_cleanup_order(self):
-        backup.tree.directory(self.dest).mkdir()
+        backup.tree.directory(self.mirror).mkdir(parents=True)
+        self.mirror.mkdir()
         flag = self.base / "ready"
         hooks = dict(self.job.hooks,
                      pre_backup=(self.hook(f"from pathlib import Path; Path('{flag}').touch()"),),
                      post_backup=(self.hook(f"from pathlib import Path; Path('{flag}').unlink()"),))
         def check(*args, **kwargs):
             self.assertTrue(flag.exists())
+            return b"[]"
         with patch("engine.tree.publish"), patch("engine.tree.invalidate"), patch("engine.commands.Rclone.run", side_effect=check) as command:
             self.invoke(self.tree(hooks=hooks))
-            self.assertEqual(command.call_count, 4)
+            self.assertIn("sync", [call.args[0] for call in command.call_args_list])
         self.assertFalse(flag.exists())

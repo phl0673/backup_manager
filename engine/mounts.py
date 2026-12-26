@@ -93,3 +93,27 @@ def live(mount, path):
     elif disk(source) != dev or device(actual) != dev:
         raise OSError("Unexpected disk")
     return int(row[0]), source, kind, dev
+
+
+def unmanaged(path):
+    """Do not treat an absent disk or share as ordinary local storage."""
+    for line in FSTAB.read_text().splitlines():
+        fields = line.partition("#")[0].split()
+        if len(fields) >= 2:
+            point = Path(decode(fields[1]))
+            if point.is_absolute() and point != Path("/") and (
+                    path.is_relative_to(point) or point.is_relative_to(path)):
+                raise OSError("Unaccounted fstab mount")
+    no_nested(path, unmanaged_path=True)
+
+
+def no_nested(path, *, unmanaged_path=False):
+    for row in MOUNTINFO.read_text().splitlines():
+        fields = row.split()
+        if len(fields) < 10 or fields[-4] != "-":
+            raise OSError("Malformed mountinfo")
+        point = Path(decode(fields[4]))
+        if point.is_relative_to(path) or (
+                unmanaged_path and point != Path("/") and path.is_relative_to(point)
+                and (fields[-3] == "cifs" or fields[-2].startswith("/dev/"))):
+            raise OSError("Undeclared or nested mount")

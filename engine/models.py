@@ -15,6 +15,7 @@ class Destination:
     path: Path
     required_mount: Path | None
     crypt: bool
+    base: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -33,10 +34,18 @@ class Job:
 
 
 @dataclass(frozen=True)
+class OvhConfig:
+    zone: str
+    output: Path
+    retention_days: int = 365
+
+
+@dataclass(frozen=True)
 class Config:
     schedule: str
     log_retention_days: int
     jobs: tuple[Job, ...]
+    ovh: OvhConfig | None = None
 
     @property
     def warnings(self):

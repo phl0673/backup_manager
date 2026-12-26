@@ -4,7 +4,7 @@
 Generic Linux/Ubuntu backup and restore engine, initially for Home Assistant on LNX, later WPM and NAS disks. Python 3 orchestrates rclone via subprocess (argument arrays, no shell); YAML describes functional behavior; cron provides one common schedule. No daemon, polling, application-level parallelism, checkpoints or push notifications. Use fcntl.flock for exclusive operations. Run as standard user, no implicit sudo. Keep application-specific logic in hooks.
 
 ## Configuration
-Private Git repository contains operational config.yaml and config.example.yaml, without secrets. rclone.conf is local and untracked, for connectivity/authentication. Credentials and common crypt password/password2 reside in 1Password, independently recoverable. Example values below are illustrative.
+Commit only the sanitized template `config.example.yaml`. Never commit live operational configuration, including `config.yaml` or host-specific copies, even to a private repository. Keep operational YAML secret-free and owner-only (0600). Use a private local file or an external path supplied via `--config`. rclone.conf is local and untracked, for connectivity/authentication. Credentials and common crypt password/password2 reside in 1Password, independently recoverable. Example values below are illustrative.
 
 ```yaml
 schedule: '0 3 * * *'

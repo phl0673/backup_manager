@@ -15,8 +15,14 @@ class Parser(argparse.ArgumentParser):
         self.exit(Exit.INVALID, "Invalid arguments. See --help.\n")
 
 
-def main(restore=False, argv=None):
-    parser = Parser()
+def parse_args(restore, argv):
+    if not restore and argv and argv[0] == "--ovh":
+        parser = Parser(prog=f"{Path(sys.argv[0]).name} --ovh")
+        parser.add_argument("--config", type=Path,
+                            default=Path(__file__).resolve().parents[1] / "config.yaml")
+        parser.set_defaults(action="ovh")
+        return parser.parse_args(argv[1:])
+    parser = Parser(epilog=None if restore else "Standalone OVH export: --ovh [--config PATH]")
     commands = parser.add_subparsers(dest="action", required=True)
     run = commands.add_parser("run")
     run.add_argument("--dry-run", action="store_true")
@@ -43,7 +49,11 @@ def main(restore=False, argv=None):
         validate = commands.add_parser("validate")
         validate.add_argument("--config", type=Path,
                               default=Path(__file__).resolve().parents[1] / "config.yaml")
-    args = parser.parse_args(argv)
+    return parser.parse_args(argv)
+
+
+def main(restore=False, argv=None):
+    args = parse_args(restore, sys.argv[1:] if argv is None else argv)
     if args.action in ("history", "status"):
         from .backup import show
         return show(args.action)
@@ -57,14 +67,19 @@ def main(restore=False, argv=None):
         return Exit.FAILED
     try:
         config = load(args.config)
+        from .backup import safe_paths
+        if not safe_paths(config, args.config):
+            return Exit.INVALID
         if restore:
             from .restore import dispatch
             return dispatch(config, args)
+        if args.action == "ovh":
+            if config.ovh is None:
+                raise ConfigError(["Missing ovh configuration"])
+            from .services.ovh import run
+            return run(config)
         if args.action == "install":
             from .install import install
-            from .backup import safe_paths
-            if not safe_paths(config):
-                return Exit.INVALID
             install(config, args.config)
             return Exit.OK
         if args.action == "run":

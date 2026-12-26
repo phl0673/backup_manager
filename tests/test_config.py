@@ -116,6 +116,8 @@ class Configuration(unittest.TestCase):
         self.root["jobs"].append(other)
         self.invalid("duplicate")
         other.update(name="other", enabled=False)
+        self.config()
+        other["destinations"][0]["path"] = "/archive/data/nested"
         self.invalid("overlaps")
         other["destinations"][0]["path"] = "/other"
         self.config()

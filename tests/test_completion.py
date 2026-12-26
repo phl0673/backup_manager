@@ -48,7 +48,10 @@ class MountSafety(Fixture):
         dest = replace(self.disk, required_mount=self.point, path=target)
         job = self.tree(source=self.point / "sub", required_mount=self.point, destinations=(dest,))
         self.assertEqual(self.invoke(job)["verification"], "SUCCESS")
-        self.assertEqual((target / "file").read_text(), "private contents")
+        self.assertEqual((target / "plain/mirror_tree/docs/file").read_text(), "private contents")
+        (self.point / "sub/file").write_text("new backup")
+        self.invoke(job)
+        self.assertEqual((target / "plain/mirror_tree/docs/file").read_text(), "new backup")
 
     def test_exact_identity_and_replacement(self):
         child = self.point / "sub"
@@ -348,6 +351,17 @@ class Retention(Fixture):
         self.assertEqual(self.result.purged, 0)
         self.assertIn("missing manifest", self.result.warnings[0])
 
+    def test_publication_lost_during_history_scan(self):
+        def changed(cmd, name, *args, **kwargs):
+            if cmd == "cat" and name == self.old + ".json":
+                del self.objects[self.new + ".tgz"]
+            return self.run_remote(cmd, name, *args, **kwargs)
+        self.remote.run.side_effect = changed
+        self.assertRaises(ValueError, self.retain)
+        self.assertIn(self.old + ".tgz", self.objects)
+        self.assertIn(self.old + ".json", self.objects)
+        self.assertEqual(self.result.purged, 0)
+
     def test_mount_failure_before_deletion(self):
         def changed(cmd, *args, **kwargs):
             if cmd == "cat":
@@ -367,16 +381,17 @@ class Retention(Fixture):
     def test_independent_local_destinations(self):
         other = self.base / "other"
         other.mkdir()
-        for directory in (self.dest, other):
+        for directory in (self.snap, other / "plain/snapshot_tgz/docs"):
+            directory.mkdir(parents=True)
             for name, raw in self.objects.items():
                 if name.startswith(self.old):
                     (directory / name).write_bytes(raw)
-        (self.dest / (self.old + ".json")).write_text("bad")
+        (self.snap / (self.old + ".json")).write_text("bad")
         job = replace(self.job, destinations=(self.disk, replace(self.disk, name="second", path=other)))
         self.invoke(job)
         self.assertEqual([d["purged"] for d in self.result["destinations"]], [0, 1])
         self.assertTrue(self.report["warnings"])
-        self.assertTrue((self.dest / (self.old + ".tgz")).exists())
+        self.assertTrue((self.snap / (self.old + ".tgz")).exists())
         self.assertFalse((other / (self.old + ".tgz")).exists())
 
 

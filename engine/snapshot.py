@@ -1,16 +1,16 @@
-import gzip
 import hashlib
 import json
 import os
-import stat
 import re
 import shutil
+import stat
 import tarfile
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .commands import Rclone, RemoteError, filters
+from . import recovery
+from .commands import Rclone, RemoteError, filters, unique_object
 
 STAMP = "%Y%m%dT%H%M%S%fZ"
 
@@ -24,41 +24,49 @@ def digest(path):
 
 
 def validate(path):
-    with gzip.open(path) as stream:
-        while stream.read(1024 * 1024):
-            pass
     with tarfile.open(path, "r:gz") as archive:
-        if not archive.next() or archive.getmembers()[0].name != ".":
-            raise ValueError("Invalid archive")
+        try:
+            recovery.inspect_archive(archive, path)
+        except recovery.Rejected as exc:
+            raise ValueError("Invalid archive") from exc
+
+
+def add_member(archive, dirs, name, kind, size):
+    with dirs.open(name.parent) as (fd, parent):
+        leaf = name.name or "."
+        if kind == "file":
+            def opener(path, flags):
+                return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+
+            if not stat.S_ISREG(os.stat(leaf, dir_fd=fd, follow_symlinks=False).st_mode):
+                raise ValueError("Unsafe source type")
+            with open(leaf, "rb", opener=opener) as stream:
+                info = archive.gettarinfo(fileobj=stream, arcname=str(name))
+                if not info or not (info.isreg() or info.islnk()) or os.fstat(stream.fileno()).st_size != size:
+                    raise ValueError("Source file changed")
+                archive.addfile(info, stream if info.isreg() else None)
+        else:
+            info = archive.gettarinfo(f"{parent}/{leaf}", arcname=str(name))
+            if not info or not (info.isdir() if kind == "dir" else info.issym()):
+                raise ValueError("Source type changed")
+            archive.addfile(info)
 
 
 def create(job, guard, source, stage):
-    entries = json.loads(Rclone(guard).run("lsjson", source, "-R", "--links", *filters(job)))
-    members = [(".", Path(source))]
-    size = 1024 * 1024
-    for entry in entries:
-        name = entry["Path"]
-        if Path(name).is_absolute() or ".." in Path(name).parts:
-            raise ValueError("Invalid member")
-        path = Path(source) / name
-        if name.endswith(".rclonelink") and not entry["IsDir"]:
-            name = name.removesuffix(".rclonelink")
-            path = Path(source) / name
-            if not path.is_symlink():
-                raise ValueError("Reserved link suffix")
-        mode = path.lstat().st_mode
-        if not (stat.S_ISLNK(mode) or stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
-            raise ValueError("Unsupported member")
-        size += max(0, entry["Size"]) + 4096 + len(os.fsencode(name))
-        members.append((name, path))
+    entries = recovery.tree_entries(Rclone(guard), None, True, source, filters(job))
+    entries.setdefault(Path("."), recovery.Entry("dir"))
+    size = 1024 * 1024 + sum(e.size + 4096 + len(os.fsencode(name))
+                             for name, e in entries.items())
     if shutil.disk_usage(stage).free < size + size // 100:
         raise OSError("Insufficient space")
     stamp = datetime.now(timezone.utc).strftime(STAMP)
     path = stage / f"{job.name}-{stamp}-{uuid.uuid4().hex}.tgz"
     guard.check()
     with tarfile.open(path, "x:gz", dereference=False) as archive:
-        for name, member in members:
-            archive.add(member, arcname=name, recursive=False)
+        dirs = recovery.Directories(job.source, guard, {})
+        for name in sorted(entries):
+            member = entries[name]
+            add_member(archive, dirs, name, member.kind, member.size)
     guard.check()
     validate(path)
     manifest = path.with_suffix(".json")
@@ -97,9 +105,34 @@ def listing(remote, *, missing=True, links=False):
 PAIR = r"-([0-9]{8}T[0-9]{12}Z)-[a-f0-9]{32}\.(tgz|json)"
 
 
+def check_namespace(job, names):
+    allowed = re.compile(re.escape(job.name) + PAIR.replace("tgz|json", r"tgz|json|corrupt\.json"))
+    if any(size is None or not allowed.fullmatch(name) for name, size in names.items()):
+        raise ValueError("Foreign or ambiguous snapshot namespace")
+
+
+def flagged(stem, names):
+    return stem + ".corrupt.json" in names
+
+
+def mark(remote, stage, stem, reason):
+    """Never overwrite or remove a flag, even if its contents cannot be parsed."""
+    name = stem + ".corrupt.json"
+    marker = stage / name
+    raw = json.dumps(dict(id=stem, detected=datetime.now(timezone.utc).strftime(STAMP),
+                          reason=reason)).encode()
+    marker.write_bytes(raw)
+    remote.run("copyto", str(marker), remote.file(name), "--immutable")
+    if (listing(remote, missing=False, links=True).get(name) != len(raw)
+            or remote.run("cat", remote.file(name), "--count", "65537") != raw):
+        raise ValueError("Unverified corruption marker")
+
+
 def candidates(job, names):
     pattern = re.compile(re.escape(job.name) + PAIR)
-    for stem in sorted({name.rsplit(".", 1)[0] for name in names if pattern.fullmatch(name)}):
+    normalized = (name.removesuffix(".corrupt.json") + ".json" if name.endswith(".corrupt.json")
+                  else name for name in names)
+    for stem in sorted({name.rsplit(".", 1)[0] for name in normalized if pattern.fullmatch(name)}):
         stamp = pattern.fullmatch(stem + ".tgz")[1]
         try:
             created = datetime.strptime(stamp, STAMP).replace(tzinfo=timezone.utc)
@@ -109,14 +142,10 @@ def candidates(job, names):
             yield stem, stamp, (datetime.now(timezone.utc) - created).days
 
 
-def unique_object(fields):
-    data = dict(fields)
-    if len(fields) != len(data):
-        raise ValueError("Duplicate manifest field")
-    return data
-
-
 def manifest(job, remote, names, archive, marker, stamp, *, strict=False):
+    if flagged(archive.removesuffix(".tgz"), names):
+        missing = "missing archive, " if archive not in names else "missing manifest, " if marker not in names else ""
+        return missing + "corruption marker present (checksum or archive safety rejection)"
     if archive not in names:
         return "missing archive"
     if marker not in names:
@@ -151,13 +180,14 @@ def retain(job, remote, result, pair, before):
     result.retention = "FAILED"
     result.error = "Snapshot retention failed"
     result.purged = 0
-    names = listing(remote, missing=False)
+    names = listing(remote, missing=False, links=True)
     expected = before | {path.name: path.stat().st_size for path in pair}
     if names != expected:
         raise ValueError("Incomplete or changed listing")
     expired = []
     for name in before:
         if (name.startswith(job.name + "-") and name.endswith((".tgz", ".json"))
+                and not name.endswith(".corrupt.json")
                 and not re.fullmatch(re.escape(job.name) + PAIR, name)):
             # An untrusted name can contain secrets. Never echo it.
             result.warnings.append("Preserved unrecognized snapshot filename")
@@ -169,6 +199,9 @@ def retain(job, remote, result, pair, before):
             result.warnings.append(f"Preserved {stem} ({reason})")
         elif days >= job.retention_days:
             expired.append((archive, marker))
+    if expired and (listing(remote, missing=False, links=True) != expected or
+                    remote.run("cat", remote.file(pair[1].name), "--count", "65537") != pair[1].read_bytes()):
+        raise ValueError("Publication changed during retention scan")
     for archive, marker in expired:
         for name in (marker, archive):
             remote.run("deletefile", remote.file(name))
@@ -178,9 +211,10 @@ def retain(job, remote, result, pair, before):
 
 def publish(job, remote, result, pair):
     archive, marker = pair
-    names = listing(remote)
+    names = listing(remote, links=True)
     if archive.name in names or marker.name in names:
         raise FileExistsError
+    check_namespace(job, names)
     remote.run("copy", str(archive), remote.root, "--immutable", stats=result)
     if job.verify:
         result.verification = "FAILED"

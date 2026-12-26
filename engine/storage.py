@@ -3,6 +3,7 @@ import os
 from contextlib import ExitStack
 from pathlib import Path
 
+from . import mounts
 from .paths import check_access
 
 
@@ -50,18 +51,21 @@ class Guard(ExitStack):
             raise OSError("Pinned storage changed")
         return fd
 
-    def bind(self, path, mount=None, destination=False):
-        self.expected = check_access(path, mount, destination=destination)
+    def bind(self, path, mount=None, destination=False, managed=None):
+        self.managed = managed
+        if managed and (managed == mount or not path.is_relative_to(managed) or path == managed):
+            raise OSError("Invalid namespace")
+        self.expected = check_access(path, mount, destination=destination, managed=managed)
         if mount and mount_id(self.pin(mount)) != self.expected[0]:
             raise OSError("Mount replaced")
         # --links interprets a bare /proc/self/fd/N as a symlink.
         base = path.parent
-        while destination and not mount and not base.exists():
+        while destination and (not mount or managed) and not base.exists():
             base = base.parent
         fd = self.parent_fd = self.pin(base)
         if mount and mount_id(fd) != self.expected[0]:
             raise OSError("Nested mount boundary")
-        if (mount or not destination or path.exists()) and mount_id(self.pin(path)) != mount_id(fd):
+        if (not destination or path.exists()) and mount_id(self.pin(path)) != mount_id(fd):
             raise OSError("Unpinned mount boundary")
         self.access = path, mount, destination
         self.check()
@@ -72,7 +76,9 @@ class Guard(ExitStack):
             self.parent.check()
         if hasattr(self, "access"):
             path, mount, destination = self.access
-            if check_access(path, mount, destination=destination) != self.expected:
+            if not mount:
+                mounts.unmanaged(path)
+            if check_access(path, mount, destination=destination, managed=self.managed) != self.expected:
                 raise OSError("Mount identity changed")
         for directory, expected in self.pins.items():
             fd = open_directory(directory)

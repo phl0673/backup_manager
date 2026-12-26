@@ -5,9 +5,15 @@ import os
 import signal
 import subprocess
 from contextlib import contextmanager
-from pathlib import Path
 
 from . import credentials
+
+
+def unique_object(fields):
+    data = dict(fields)
+    if len(fields) != len(data):
+        raise ValueError("Duplicate manifest field")
+    return data
 
 
 @contextmanager
@@ -33,6 +39,8 @@ def hooks(job, stage, outcome):
         try:
             with process(hook.command, env=credentials.environment(),
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as child:
+                outcome.hooks_executed = True
+                outcome.hook_side_effects = "unknown"
                 status = "SUCCESS" if child.wait(timeout=hook.timeout) == 0 else "FAILED"
         except subprocess.TimeoutExpired:
             status = "TIMEOUT"
@@ -64,9 +72,7 @@ class Rclone:
         if destination is None:
             return
         if destination.dest == "gdrive":
-            path = Path.home() / ".config/rclone/rclone.conf"
-            credentials.private(path.parent, True)
-            credentials.private(path)
+            path = credentials.credential_file("rclone/rclone.conf")
             self.config = str(path)
             remotes = [line.split() for line in self.run("listremotes", "--long").splitlines()]
             if [b"gdrive:", b"drive"] not in remotes or any(

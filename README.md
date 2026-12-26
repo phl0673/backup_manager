@@ -7,7 +7,35 @@ Use Linux with Python 3.10+ and the existing shared environment managed by works
 "$HOME/.venv/bin/python" -m unittest discover -v
 ```
 
-Without `--config`, validation reads `config.yaml` next to the scripts. Use the example as a starting point for the private repository. Both sample jobs are disabled. Keep operational YAML secret-free, including hook arguments. Keep credentials and rclone.conf outside Git. Validation returns 0 even with warnings and 2 for invalid configuration or CLI use. It never runs hooks, checks live storage, installs cron entries or creates operational state.
+Without `--config`, validation reads `config.yaml` next to the scripts. Commit only the sanitized template `config.example.yaml`. Never commit live operational configuration, even in a private repository. Keep `config.yaml` local and owner-only (0600), or use a private path outside the checkout with `--config`. Keep local copies, credential exports, reports and snapshot data out of Git. Both sample jobs are disabled. Keep operational YAML secret-free, including hook arguments. Keep credentials and rclone.conf outside Git. Validation returns 0 even with warnings and 2 for invalid configuration or CLI use. It never runs hooks, checks live storage, installs cron entries or creates operational state.
+
+## Linux prerequisites and offline tests
+
+Run as an ordinary user on Linux with procfs, POSIX file permissions, advisory
+locks and descriptor-relative filesystem operations. Mount checks use
+`/etc/fstab`, `/proc/self/mountinfo` and, for block devices, `lsblk`.
+The runtime requires PyYAML. See `requirements.txt` and `requirements-dev.txt`
+for the supported package ranges.
+
+- Filesystem transfers and restores use rclone. Drive also needs a private
+  configured remote. Crypt and OVH use the 1Password CLI (`op`). OVH uses
+  Python HTTPS with system CA trust and synchronized time.
+- Scheduling needs `crontab`. Hooks require their configured executables.
+  Offline validation needs none of these external commands.
+- For full regression, put rclone and util-linux `lsblk` on PATH and provide
+  writable temporary storage. The tests use disposable local data, simulated
+  crontabs and mocked provider access. Missing tools can skip tests. Check
+  the final count and skips before accepting a run.
+
+The verified Linux setup used Python 3.14.4, PyYAML 6.0.4, coverage.py 7.18.0,
+rclone 1.60.1-DEV and lsblk 2.41.3. These versions describe the test
+environment. Run in a clean source copy with no operational files.
+
+```sh
+command -v rclone && command -v lsblk
+"$HOME/.venv/bin/python" -m coverage run --branch -m unittest discover -v
+"$HOME/.venv/bin/python" -m coverage report -m --precision=2
+```
 
 ## Configuration reference
 
@@ -96,3 +124,67 @@ The last command targets the original source. Review a dry run first. Explicit r
 **OQ-P4-06**. For a tree at parent/data, reserve a sibling under parent named `.backup-manager-tree-` plus the lowercase SHA-256 of the basename data, without a newline. The logical file current.json uses the same crypt setting and keys as the data. Do not use this reserved prefix in configured paths or restore targets. The parent must allow creation of the sibling or an administrator must provide a writable, dedicated directory. The marker is never inside the sync path. Do not change encryption in place or share these directories with other writers.
 
 A real backup removes and checks the old marker before changing tree data. After transfer and configured verification, it lists the resulting destination, including copy extras, and publishes and reads back the new marker. Counts include translated links and their logical sizes, excluding directories. Discovery reports the validated manifest. A valid zero-file tree preserves unrelated target data. Missing, invalid and inconsistent markers block tree recovery. For a legacy tree, retain a safe independent copy before running a new successful backup, especially when using mirror. Dry runs never establish a marker. File counts and total bytes cannot detect all content changes or independently prove historical integrity.
+
+## Phase 5 safety checks
+
+Reserve separate paths for application state, active YAML, the shared environment and credential stores. Validation rejects overlaps with those protected locations. Credential files must be private, singly linked and reached without redirection. Keep hooks trusted and run from a clean environment. Never pass secrets as hook parameters. Backup checks for undeclared fstab boundaries and nested mounts at runtime, including paths outside common mount directories.
+
+Before updating a tree, the engine checks for snapshot names and inspects existing local destination entries. Native local transfers can change an external file through a hard link or an existing symlink. Resolve conflicting links manually, keep data and marker directories dedicated and quiescent, and never switch format or encryption in place. These checks cannot prevent replacement during a running subprocess. A failed tree transfer may already have changed data. Inspect the destination before retrying.
+
+TGZ creation uses the restore archive safety checks. Unsafe links can prevent publication. Retention rechecks the listing and new manifest after scanning history when deletion is planned. Keep independent copies and investigate any reported corruption before the next purge. Historical retention does not remember earlier restore failures.
+
+Both dry-run commands keep old execution records. A report publication failure returns a nonzero exit and prints the available outcome. Check stderr and the exit code even if a previous status report looks successful.
+
+## Standalone OVH EU DNS snapshots
+
+Add this optional top-level mapping alongside the required schedule and jobs.
+For a dedicated configuration use `jobs: []`. Replace the example zone and
+choose a separate private local root per zone.
+
+```yaml
+ovh:
+  zone: example.org
+  output: ~/ovh-dns-backups
+  retention_days: 365
+```
+
+Use an ASCII zone name and an absolute or ~/ path with an existing trusted
+parent. Keep the output outside Git, protected state, job sources, destinations
+and mounted shares. Symlink components and common mount roots are refused.
+Existing backup directories must belong to the caller with mode 0700.
+
+Validate offline with `python backup.py validate`. After implementation review
+and authorization, run `python backup.py --ovh` using the shared Python.
+Both commands accept a trailing `--config PATH` and default to config.yaml
+beside backup.py. The standalone option runs only this local export. It
+does not accept a job, dry-run or another command. Ordinary runs, hooks,
+install and scheduled jobs never select the module automatically.
+
+Use the existing 1Password CLI service account setup. Grant read access to
+`op://cli-access-only/OVH-DNS-BACKUP-API/{field}` for application_key,
+application_secret and consumer_key. Keep values out of YAML and command
+arguments. Only authorize GET on /domain/zone/{zone}/export, /record and
+/record/* under that zone. The module reads no proxy settings. Up-to-date
+system time is required for signing. Each of N + 4 HTTPS reads has a
+15-second timeout and redirects are refused.
+
+The shared lock, private logs, JSON history and execution record retention
+apply. Exit codes are 0 for success, 1 for failure, 2 for invalid input and
+4 for lock contention. Find the UTC snapshot name in the OVH job's
+`namespace` field. Under `output/published/<timestamp>/`, run
+`sha256sum --check SHA256SUMS` to verify zone.txt, records.json and
+metadata.json. Files are plaintext mode 0600. The unsigned manifest detects
+accidental changes. Repeated ID and export reads detect drift without
+guaranteeing a transactional snapshot. Interrupted runs may leave private
+.staging- directories. There is no remote transfer or restore.
+
+OVH retention defaults to 365 days even for existing configurations. Set
+a positive integer independently of job and log retention. Under the shared
+lock, a verified publication triggers local cleanup for this zone only.
+Age is measured in 24-hour days from UTC directory timestamps relative to
+the new publication. The boundary, new snapshot and later timestamps stay.
+Only exact private snapshots with matching contents and hashes qualify.
+Unknown, damaged, linked and staging entries stay in place. Review logs
+for skips and deletions. A cleanup error leaves the verified job successful
+and marks the run PARTIAL (exit 1). Check the affected directory manually
+if removal stopped partway through. Keep the output exclusive to this job.

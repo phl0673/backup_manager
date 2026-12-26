@@ -4,7 +4,7 @@ from pathlib import Path
 import yaml
 
 from .cron import valid_schedule
-from .models import Config, Destination, Hook, Job
+from .models import Config, Destination, Hook, Job, OvhConfig
 from .paths import overlaps, parse_path
 
 HOOKS = ("pre_backup", "post_backup", "pre_restore", "post_restore")
@@ -139,10 +139,13 @@ class Validator:
         if mount and not path.is_relative_to(mount):
             self.errors.append(f"{at}.{key} outside required_mount")
         source = key == "source"
-        for other, provider, was_source, label in self.paths:
+        for other, provider, was_source, label, owner, point in self.paths:
+            if (not source and not was_source and backend == provider and path == other
+                    and self.owner.casefold() != owner.casefold() and mount == point):
+                continue
             if backend == provider and not (source and was_source) and overlaps(path, other):
                 self.errors.append(f"{at}.{key} overlaps {label}")
-        self.paths.append((path, backend, source, f"{at}.{key}"))
+        self.paths.append((path, backend, source, f"{at}.{key}", self.owner, mount))
         return path, mount
 
     def destinations(self, data, at):
@@ -181,6 +184,7 @@ class Validator:
         data = self.mapping(item, at, "name enabled source required_mount mode format "
                             "destinations exclude verify retention_days " + " ".join(HOOKS))
         name = self.name(data, at, seen)
+        self.owner = name
         source, mount = self.location(data, at, "source")
         mode = self.field(data, at, "mode", str)
         fmt = self.field(data, at, "format", str)
@@ -199,7 +203,7 @@ class Validator:
                    {key: tuple(self.hooks(data, at, key)) for key in HOOKS})
 
     def validate(self, data):
-        root = self.mapping(data, "config", "schedule log_retention_days defaults jobs")
+        root = self.mapping(data, "config", "schedule log_retention_days defaults jobs ovh")
         schedule = self.field(root, "config", "schedule", str)
         if not valid_schedule(schedule):
             self.errors.append("Invalid cron schedule")
@@ -211,6 +215,26 @@ class Validator:
         seen = set()
         items = self.field(root, "config", "jobs", list)
         jobs = tuple(self.job(item, f"jobs[{i}]", seen) for i, item in enumerate(items))
+        ovh = None
+        if "ovh" in root:
+            from .services.ovh import zone_name
+            settings = self.mapping(root["ovh"], "ovh", "zone output retention_days")
+            retention = self.field(settings, "ovh", "retention_days", int, 365, minimum=1)
+            try:
+                zone = zone_name(self.field(settings, "ovh", "zone", str))
+            except ValueError:
+                self.errors.append("ovh.zone must be an ASCII DNS zone name")
+                zone = ""
+            try:
+                output = parse_path(self.field(settings, "ovh", "output", str))
+                if any(output.is_relative_to(p) for p in ("/mnt", "/media", "/run/media")):
+                    self.errors.append("ovh.output requires local storage")
+                for path, backend, _, label, *_ in self.paths:
+                    if backend == "local" and overlaps(output, path):
+                        self.errors.append(f"ovh.output overlaps {label}")
+                ovh = OvhConfig(zone, output, retention)
+            except (ValueError, RuntimeError):
+                self.errors.append("ovh.output is unsafe")
         if self.errors:
             raise ConfigError(self.errors)
-        return Config(schedule, days, jobs)
+        return Config(schedule, days, jobs, ovh)

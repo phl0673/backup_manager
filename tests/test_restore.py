@@ -37,7 +37,7 @@ class RestoreFixture(Fixture):
 
     def cli(self, *args, job=None, action="run", expected=0, original=False, answer=None):
         config = replace(self.config, jobs=(job or self.job,))
-        options = [action, "docs", "--config", str(self.path), *args]
+        options = [action, (job or self.job).name, "--config", str(self.path), *args]
         if action == "run" and not original:
             options.extend(["--target", str(self.target)])
         stdin = io.StringIO(answer or "")
@@ -137,7 +137,7 @@ jobs:
 
     def test_history(self):
         self.invoke()
-        old = next(self.dest.glob("*.tgz"))
+        old = next(self.snap.glob("*.tgz"))
         stamp = json.loads(old.with_suffix(".json").read_text())["timestamp"]
         (self.src / "sub/file").write_text("new")
         self.invoke()
@@ -151,7 +151,7 @@ jobs:
         self.assertEqual((self.target / "sub/file").read_text(), "private contents")
         self.cli(answer="YES")
         self.assertEqual((self.target / "sub/file").read_text(), "new")
-        newest = self.dest / (listed[0]["id"] + ".tgz")
+        newest = self.snap / (listed[0]["id"] + ".tgz")
         raw = newest.read_bytes()
         newest.write_bytes(b"X" + raw[1:])
         self.cli(answer="YES")
@@ -161,7 +161,7 @@ jobs:
     def test_metadata_anomalies_and_corruption(self):
         job = replace(self.job, verify=False)
         self.invoke(job)
-        archive = next(self.dest.glob("*.tgz"))
+        archive = next(self.snap.glob("*.tgz"))
         marker = archive.with_suffix(".json")
         raw = marker.read_bytes()
         for value in (None, b"bad", raw.replace(b"docs", b"else")):
@@ -196,9 +196,10 @@ jobs:
 class Safety(RestoreFixture):
     def setUp(self):
         super().setUp()
-        self.dest.joinpath("file").write_text("new")
+        self.mirror.mkdir(parents=True)
+        self.mirror.joinpath("file").write_text("new")
         self.job = self.tree()
-        marker = patch("engine.tree.read", return_value={"timestamp": "20240101T000000000000Z", "files": 1})
+        marker = patch("engine.tree.read", return_value={"timestamp": "20240101T000000000000Z", "files": 1, "bytes": 3})
         marker.start()
         self.addCleanup(marker.stop)
         self.calls = []
@@ -206,12 +207,12 @@ class Safety(RestoreFixture):
 
         def run(remote, action, *args, **kwargs):
             self.calls.append(action)
-            if action == self.failure:
+            if action == self.failure and (action != "check" or "--one-way" in args):
                 raise OSError("SENTINEL")
             if action == "lsjson":
                 return b'[{"Name":"file","Path":"file","Size":3,"IsDir":false}]'
-            if action == "copyto":
-                Path(args[1]).write_text("new")
+            if action == "copy":
+                (Path(args[1]) / "file").write_text("new")
             return b""
         mock = patch.object(Rclone, "run", run)
         mock.start()
@@ -274,7 +275,7 @@ class Safety(RestoreFixture):
         original = Rclone.run
 
         def interrupt(remote, action, *args, **kwargs):
-            if action == "check":
+            if action == "check" and "--one-way" in args:
                 os.kill(os.getpid(), signal.SIGTERM)
             return original(remote, action, *args, **kwargs)
 
@@ -349,7 +350,7 @@ class Safety(RestoreFixture):
         self.assertEqual((self.src / "sub/file").read_text(), "private contents")
 
     def test_unavailable_space_or_content(self):
-        self.failure = "cat"
+        self.failure = "copy"
         self.cli(expected=1)
         self.failure = None
         with patch("engine.recovery.shutil.disk_usage") as usage:
@@ -385,7 +386,8 @@ class Safety(RestoreFixture):
 
 class ArchiveSafety(RestoreFixture):
     def packed(self, members):
-        archive = self.dest / "docs-20240101T000000000000Z-00000000000000000000000000000000.tgz"
+        self.snap.mkdir(parents=True, exist_ok=True)
+        archive = self.snap / "docs-20240101T000000000000Z-00000000000000000000000000000000.tgz"
         with tarfile.open(archive, "w:gz") as tar:
             for name, kind, link in [(".", tarfile.DIRTYPE, ""), *members]:
                 item = tarfile.TarInfo(name)
@@ -431,6 +433,7 @@ class EdgeCases(RestoreFixture):
                           record["timestamp"])
 
     def test_mixed_storage_and_foreign_markers(self):
+        self.mirror.mkdir(parents=True)
         items = [dict(Name=n, Size=2, IsDir=False) for n in
                  ("docs-invalid.tgz", "other.json", "else-20240101T000000000000Z-"+"b"*32+".json", "docs-20240101T000000000000Z-"+"a"*32+".tgz")]
         with patch.object(Rclone, "run", return_value=json.dumps(items).encode()):
@@ -443,9 +446,10 @@ class EdgeCases(RestoreFixture):
         self.assertFalse(self.target.exists())
 
     def test_tree_changed_after_confirmation(self):
+        self.mirror.mkdir(parents=True)
         def files(size):
             return json.dumps([dict(Name="a", Path="a", Size=size, IsDir=False)])
-        with patch("engine.tree.read", return_value={"timestamp": "test"}), patch.object(Rclone, "run", side_effect=[files(1), files(1), b"", files(2)]):
+        with patch("engine.tree.read", return_value={"timestamp": "test", "files": 1, "bytes": 1}), patch.object(Rclone, "run", side_effect=[files(1), files(1), b"", b"", files(2)]), patch.object(recovery, "staged_files"):
             self.assertIn("changed", self.cli(job=self.tree(), expected=1)["error"])
         self.assertFalse(self.target.exists())
 
@@ -454,7 +458,7 @@ class EdgeCases(RestoreFixture):
         remote = Mock()
         file = dict(Path="file", IsDir=False, Size=1)
         link = dict(Path="link.rclonelink", IsDir=False, Size=1)
-        for items in ([file, file], [dict(file, IsDir=0)], [dict(file, Size=-1)],
+        for items in ([file, file], [dict(file, Name="other")], [dict(file, IsDir=0)], [dict(file, Size=-1)],
                       [link], [dict(file, Path="../other")], [file, dict(file, Path="file/nested")]):
             remote.run.side_effect = [json.dumps(items), b"too long"]
             self.assertRaises(recovery.Rejected, recovery.tree_entries, remote, None, False)
@@ -475,6 +479,7 @@ class EdgeCases(RestoreFixture):
         self.assertFalse(self.target.exists())
 
     def test_alternate_mount_from_fstab(self):
+        self.mirror.mkdir(parents=True)
         self.target.mkdir()
         mount = self.target
         self.tab.write_text(f"//nas/data {mount} cifs defaults\n")
@@ -488,7 +493,7 @@ class EdgeCases(RestoreFixture):
         num = mount_id(fd)
         os.close(fd)
         identity = (num, "//nas/data", "cifs", mount.stat().st_dev)
-        with patch("engine.tree.read", return_value={"timestamp": "test"}), patch("engine.mounts.live", return_value=identity) as live, patch.object(
+        with patch("engine.tree.read", return_value={"timestamp": "test", "files": 1, "bytes": 3}), patch("engine.mounts.live", return_value=identity) as live, patch.object(
                 Rclone, "run", return_value=b'[{"Name":"f","Path":"f","Size":3,"IsDir":false}]'):
             self.cli("--dry-run", job=self.tree())
             live.assert_called_with(mount, self.target)

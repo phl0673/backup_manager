@@ -62,12 +62,15 @@ class Outcome:
     files: int | None = None
     bytes: int | None = None
     verification: str | None = None
+    namespace: str | None = None
     purged: int | None = None
     warnings: list[str] = field(default_factory=list)
     deletes: int | None = None
     retention: str | None = None
     error: str | None = None
     plan: str | None = None
+    hooks_executed: bool = False
+    hook_side_effects: str = "not_applicable"
     hooks: dict[str, str] = field(default_factory=dict)
     destinations: list["Outcome"] = field(default_factory=list)
 
@@ -94,12 +97,16 @@ class Report:
         result["duration_seconds"] = monotonic() - result.pop("_start")
         result.update(status=status, disposition=disposition, ended=now())
 
-        def clean(value):
+        def clean(value, field_name=None):
             if isinstance(value, dict):
-                return {redact(key, secrets): clean(item) for key, item in value.items()}
+                return {redact(key, secrets): clean(item, key) for key, item in value.items()}
             if isinstance(value, list):
                 return [clean(item) for item in value]
             if isinstance(value, str):
+                if (field_name in ("name", "backup_id", "id")
+                        and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", value)
+                        and not any(secret and secret in value for secret in secrets)):
+                    return value
                 return redact(value, secrets)
             return value
 

@@ -14,3 +14,55 @@ tmp/
 *.lock
 
 .coverage.*
+service-account-token*
+
+# Local configuration and credential material
+/.secrets.*
+/config.*.yaml.*
+/config.*.yml.*
+/config.yaml*
+/config.yml*
+/config.*.yaml
+/config.*.yml
+!/config.example.yaml
+/credentials.*
+/secrets.*
+/.1password/
+/.config/rclone/
+/.config/1password/
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+
+# Reports, test output and editor files
+/report-*.md
+/coverage.json
+/coverage.xml
+/htmlcov/
+.tox/
+.mypy_cache/
+.ruff_cache/
+*.tmp
+*.bak
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Backup staging and payloads
+.staging-*/
+.backup-manager-tree-*/
+/ovh-dns-backups/
+/published/
+/snapshots/
+/backups/
+/restore-output/
+zone.txt
+records.json
+metadata.json
+SHA256SUMS
+*.tgz
+*.tar.gz

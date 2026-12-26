@@ -27,3 +27,9 @@ jobs:
         path: /mnt/archive/photos
         required_mount: /mnt/archive
         crypt: false
+
+# Optional standalone local export. Only backup.py --ovh invokes it.
+ovh:
+  zone: example.org
+  output: ~/ovh-dns-backups
+  retention_days: 365
